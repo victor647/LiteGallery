@@ -1,19 +1,38 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+import rawpy
+from PIL import Image, ImageDraw
 
-from photo_manager.converter import convert_raw
+from photo_manager.cancellation import CancellationToken, OperationCancelled
+from photo_manager.converter import convert_raw, image_dimensions
 from photo_manager.database import Catalog
 from photo_manager.exposure import analyze_exposure
+from photo_manager.gallery import folder_stats_lines
+from photo_manager.histogram import compute_histogram
 from photo_manager.lightroom_bridge import LightroomBridge
-from photo_manager.models import ExportPreset
-from photo_manager.scanner import read_capture_time, scan_directory
+from photo_manager.models import ExportPreset, FolderStats, PhotoRecord
+from photo_manager.scanner import (
+    list_child_directories,
+    read_capture_time,
+    scan_directory,
+    scan_folder_stats,
+)
+from photo_manager.similarity import (
+    PairDecision,
+    PairwiseReview,
+    SimilarPhotoGroup,
+    _raw_exposure_value,
+    analyze_similar_photos,
+)
 
 
 def test_scan_only_current_folder_and_returns_child_folders(tmp_path: Path) -> None:
@@ -21,6 +40,7 @@ def test_scan_only_current_folder_and_returns_child_folders(tmp_path: Path) -> N
     nested = root / "subfolder"
     nested.mkdir(parents=True)
     (root / "one.CR3").write_bytes(b"raw")
+    (root / "clip.MP4").write_bytes(b"video")
     (nested / "two.psd").write_bytes(b"psd data")
     (nested / "notes.txt").write_text("ignore", encoding="utf-8")
 
@@ -30,6 +50,50 @@ def test_scan_only_current_folder_and_returns_child_folders(tmp_path: Path) -> N
     assert result.total_bytes == len(b"raw")
     assert result.records[0].extension == ".cr3"
     assert result.directories == (nested.resolve(),)
+    assert result.root_stats.photo_count == 1
+    assert result.root_stats.video_count == 1
+    assert result.root_stats.total_bytes == len(b"raw") + len(b"video")
+    assert result.direct_video_count == 1
+
+
+def test_list_child_directories_does_not_scan_folder_contents(
+    tmp_path: Path,
+) -> None:
+    child = tmp_path / "child"
+    nested = child / "nested"
+    nested.mkdir(parents=True)
+    (tmp_path / "photo.jpg").write_bytes(b"image")
+
+    assert list_child_directories(tmp_path) == (child.resolve(),)
+
+
+def test_scan_reports_photo_count_and_size_for_child_folders(tmp_path: Path) -> None:
+    root = tmp_path / "photos"
+    child = root / "child"
+    grandchild = child / "grandchild"
+    grandchild.mkdir(parents=True)
+    (child / "one.CR3").write_bytes(b"raw")
+    (child / "two.psd").write_bytes(b"psd data")
+    (child / "clip.MP4").write_bytes(b"video")
+    (child / "clip.mov").write_bytes(b"clip")
+    (child / "notes.txt").write_text("ignore", encoding="utf-8")
+    (grandchild / "three.jpg").write_bytes(b"nested")
+
+    result = scan_directory(root)
+
+    assert scan_folder_stats(child) == result.folder_stats[child]
+    assert scan_folder_stats(child, recursive=False).photo_count == 2
+    assert result.folder_stats[child].photo_count == 3
+    assert result.folder_stats[child].video_count == 2
+    assert result.folder_stats[child].total_bytes == (
+        len(b"raw")
+        + len(b"psd data")
+        + len(b"video")
+        + len(b"clip")
+        + len(b"nested")
+    )
+    assert result.computed_folder_stats[grandchild].photo_count == 1
+    assert result.computed_folder_stats[child] == result.folder_stats[child]
 
 
 def test_scan_reads_photo_capture_date_and_time(tmp_path: Path) -> None:
@@ -50,6 +114,124 @@ def test_scan_reads_photo_capture_date_and_time(tmp_path: Path) -> None:
     assert catalog.photos(root=tmp_path)[0].captured_at == expected
 
 
+def test_read_nef_capture_time_uses_rawpy_other_timestamp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = datetime.fromisoformat("2025-03-12T09:41:26")
+
+    class FakeRaw:
+        other = SimpleNamespace(timestamp=expected)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "photo_manager.scanner.rawpy.imread", lambda _path: FakeRaw()
+    )
+
+    assert read_capture_time(tmp_path / "capture.NEF") == expected
+
+
+def test_read_nef_capture_time_falls_back_to_embedded_jpeg_exif(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = "2025:03:12 09:41:26"
+    buffer = BytesIO()
+    image = Image.new("RGB", (8, 8), "white")
+    exif = Image.Exif()
+    exif[36867] = expected
+    image.save(buffer, format="JPEG", exif=exif)
+
+    class FakeRaw:
+        other = SimpleNamespace(
+            timestamp=datetime.fromisoformat("1970-01-01T00:00:00")
+        )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def extract_thumb(self):
+            return SimpleNamespace(
+                format=rawpy.ThumbFormat.JPEG,
+                data=buffer.getvalue(),
+            )
+
+    monkeypatch.setattr(
+        "photo_manager.scanner.rawpy.imread", lambda _path: FakeRaw()
+    )
+
+    assert read_capture_time(tmp_path / "capture.NEF") == datetime.fromisoformat(
+        "2025-03-12T09:41:26"
+    )
+
+
+def test_raw_bracketed_exposures_are_not_grouped_as_similar(
+    tmp_path: Path,
+) -> None:
+    captured_at = datetime.fromisoformat("2025-03-12T09:41:26")
+    exposure_values = (-6.0, -5.666667, -5.333333)
+    records = [
+        PhotoRecord(
+            path=(tmp_path / f"DSC_{index:04}.nef").resolve(),
+            root=tmp_path.resolve(),
+            extension=".nef",
+            size_bytes=1,
+            modified_ns=1,
+            captured_at=captured_at,
+        )
+        for index in range(1, 4)
+    ]
+    fingerprints = {
+        record.path: f"0000000000000000:100,100,100:{exposure_value}"
+        for record, exposure_value in zip(records, exposure_values)
+    }
+
+    result = analyze_similar_photos(records, fingerprints)
+
+    assert result.groups == ()
+    assert len(
+        analyze_similar_photos(
+            records,
+            {
+                record.path: "0000000000000000:100,100,100:-6.000000"
+                for record in records
+            },
+        ).groups
+    ) == 1
+
+
+def test_raw_exposure_value_uses_iso_shutter_and_aperture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeRaw:
+        other = SimpleNamespace(
+            iso_speed=100,
+            shutter_speed=0.01,
+            aperture=10,
+        )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "photo_manager.similarity.rawpy.imread", lambda _path: FakeRaw()
+    )
+
+    assert _raw_exposure_value(tmp_path / "capture.NEF") == pytest.approx(-6.643856)
+
+
 def test_catalog_preserves_labels_and_sync_state_after_rescan(
     tmp_path: Path,
 ) -> None:
@@ -68,6 +250,317 @@ def test_catalog_preserves_labels_and_sync_state_after_rescan(
     assert record.lr_sync_state == "synced"
 
 
+def test_similarity_analysis_groups_matching_photos_and_filters_different_images(
+    tmp_path: Path,
+) -> None:
+    first_path = tmp_path / "IMG_0100.jpg"
+    duplicate_path = tmp_path / "IMG_0101.jpg"
+    different_path = tmp_path / "IMG_0102.jpg"
+    image = Image.new("RGB", (128, 96), "#274b68")
+    drawing = ImageDraw.Draw(image)
+    drawing.ellipse((24, 18, 92, 86), fill="#e5d2b0")
+    drawing.rectangle((52, 45, 70, 96), fill="#8c5138")
+    image.save(first_path)
+    shutil.copyfile(first_path, duplicate_path)
+
+    unrelated = Image.new("RGB", (128, 96))
+    unrelated.putdata(
+        [
+            (column * 2, row * 2, (column + row) % 256)
+            for row in range(96)
+            for column in range(128)
+        ]
+    )
+    unrelated.save(different_path)
+
+    captured_at = datetime.fromisoformat("2025-01-01T12:00:00")
+    records = [
+        PhotoRecord(
+            path=path.resolve(),
+            root=tmp_path.resolve(),
+            extension=".jpg",
+            size_bytes=path.stat().st_size,
+            modified_ns=path.stat().st_mtime_ns,
+            captured_at=captured_at,
+        )
+        for path in (first_path, duplicate_path, different_path)
+    ]
+
+    result = analyze_similar_photos(records)
+
+    assert len(result.groups) == 1
+    assert {record.path for record in result.groups[0].records} == {
+        first_path.resolve(),
+        duplicate_path.resolve(),
+    }
+    assert result.failed_count == 0
+    assert result.compared_count == 3
+
+
+def test_similarity_analysis_uses_nearby_filename_sequence_without_capture_time(
+    tmp_path: Path,
+) -> None:
+    first_path = tmp_path / "DSC_5501.jpg"
+    second_path = tmp_path / "DSC_5502.jpg"
+    Image.new("RGB", (48, 48), "#335577").save(first_path)
+    shutil.copyfile(first_path, second_path)
+    records = [
+        PhotoRecord(
+            path=path.resolve(),
+            root=tmp_path.resolve(),
+            extension=".jpg",
+            size_bytes=path.stat().st_size,
+            modified_ns=path.stat().st_mtime_ns,
+        )
+        for path in (first_path, second_path)
+    ]
+
+    result = analyze_similar_photos(records)
+
+    assert len(result.groups) == 1
+    assert len(result.groups[0].records) == 2
+
+
+def test_similarity_threshold_gets_stricter_as_value_increases(
+    tmp_path: Path,
+) -> None:
+    records = [
+        PhotoRecord(
+            path=(tmp_path / f"IMG_100{index}.jpg").resolve(),
+            root=tmp_path.resolve(),
+            extension=".jpg",
+            size_bytes=1,
+            modified_ns=1,
+        )
+        for index in (1, 2)
+    ]
+    fingerprints = {
+        records[0].path: "0000000000000000:100,100,100:-",
+        records[1].path: "0000000000000001:100,100,100:-",
+    }
+
+    permissive = analyze_similar_photos(
+        records,
+        fingerprints,
+        similarity_threshold=98,
+    )
+    strict = analyze_similar_photos(
+        records,
+        fingerprints,
+        similarity_threshold=99,
+    )
+
+    assert len(permissive.groups) == 1
+    assert strict.groups == ()
+
+
+def test_similar_group_enforces_maximum_capture_time_span(
+    tmp_path: Path,
+) -> None:
+    start = datetime.fromisoformat("2025-03-12T09:00:00")
+    records = [
+        PhotoRecord(
+            path=(tmp_path / f"IMG_20{index}.jpg").resolve(),
+            root=tmp_path.resolve(),
+            extension=".jpg",
+            size_bytes=1,
+            modified_ns=1,
+            captured_at=start + timedelta(seconds=offset),
+        )
+        for index, offset in enumerate((0, 90, 180), start=1)
+    ]
+    fingerprints = {
+        record.path: "0000000000000000:100,100,100:-" for record in records
+    }
+
+    result = analyze_similar_photos(
+        records,
+        fingerprints,
+        max_capture_gap_seconds=120,
+    )
+
+    assert len(result.groups) == 1
+    assert {record.path for record in result.groups[0].records} == {
+        records[0].path,
+        records[1].path,
+    }
+
+
+def test_maximum_capture_gap_allows_records_with_unknown_time(
+    tmp_path: Path,
+) -> None:
+    first = PhotoRecord(
+        path=(tmp_path / "IMG_2001.jpg").resolve(),
+        root=tmp_path.resolve(),
+        extension=".jpg",
+        size_bytes=1,
+        modified_ns=1,
+        captured_at=datetime.fromisoformat("2025-03-12T09:00:00"),
+    )
+    unknown = PhotoRecord(
+        path=(tmp_path / "IMG_2002.jpg").resolve(),
+        root=tmp_path.resolve(),
+        extension=".jpg",
+        size_bytes=1,
+        modified_ns=1,
+    )
+    fingerprints = {
+        first.path: "0000000000000000:100,100,100:-",
+        unknown.path: "0000000000000000:100,100,100:-",
+    }
+
+    result = analyze_similar_photos(
+        [first, unknown],
+        fingerprints,
+        max_capture_gap_seconds=1,
+    )
+
+    assert len(result.groups) == 1
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected_pair"),
+    [
+        (PairDecision.KEEP_LEFT, ("A", "C")),
+        (PairDecision.KEEP_RIGHT, ("B", "C")),
+        (PairDecision.KEEP_BOTH, ("B", "C")),
+        (PairDecision.DELETE_BOTH, ("C", "D")),
+    ],
+)
+def test_pairwise_review_advances_to_the_expected_pair(
+    tmp_path: Path,
+    decision: PairDecision,
+    expected_pair: tuple[str, str],
+) -> None:
+    records = tuple(
+        PhotoRecord(
+            path=tmp_path / f"{name}.jpg",
+            root=tmp_path,
+            extension=".jpg",
+            size_bytes=1,
+            modified_ns=1,
+        )
+        for name in "ABCD"
+    )
+    review = PairwiseReview((SimilarPhotoGroup(records),))
+
+    first_pair = review.current_pair()
+    assert first_pair is not None
+    assert (first_pair.left.path.stem, first_pair.right.path.stem) == ("A", "B")
+    review.decide(decision)
+
+    next_pair = review.current_pair()
+    assert next_pair is not None
+    assert (next_pair.left.path.stem, next_pair.right.path.stem) == expected_pair
+
+
+def test_pairwise_review_starts_next_group_after_deleting_both(
+    tmp_path: Path,
+) -> None:
+    groups = tuple(
+        SimilarPhotoGroup(
+            tuple(
+                PhotoRecord(
+                    path=tmp_path / f"{group}{name}.jpg",
+                    root=tmp_path,
+                    extension=".jpg",
+                    size_bytes=1,
+                    modified_ns=1,
+                )
+                for name in "AB"
+            )
+        )
+        for group in ("first", "second")
+    )
+    review = PairwiseReview(groups)
+
+    review.decide(PairDecision.DELETE_BOTH)
+    next_pair = review.current_pair()
+
+    assert next_pair is not None
+    assert next_pair.group_number == 2
+    assert next_pair.left.path.stem == "secondA"
+    assert next_pair.right.path.stem == "secondB"
+
+
+def test_pairwise_review_keeps_comparing_champion_without_skipping_photos(
+    tmp_path: Path,
+) -> None:
+    records = tuple(
+        PhotoRecord(
+            path=tmp_path / f"{name}.jpg",
+            root=tmp_path,
+            extension=".jpg",
+            size_bytes=1,
+            modified_ns=1,
+        )
+        for name in "ABCD"
+    )
+    review = PairwiseReview((SimilarPhotoGroup(records),))
+    review.decide(PairDecision.KEEP_LEFT)
+    review.decide(PairDecision.KEEP_RIGHT)
+
+    next_pair = review.current_pair()
+
+    assert next_pair is not None
+    assert (next_pair.left.path.stem, next_pair.right.path.stem) == ("C", "D")
+
+
+def test_similarity_fingerprint_cache_requires_matching_file_metadata(
+    tmp_path: Path,
+) -> None:
+    image_path = tmp_path / "cached.jpg"
+    image_path.write_bytes(b"image bytes")
+    record = PhotoRecord(
+        path=image_path.resolve(),
+        root=tmp_path.resolve(),
+        extension=".jpg",
+        size_bytes=image_path.stat().st_size,
+        modified_ns=image_path.stat().st_mtime_ns,
+    )
+    catalog = Catalog(tmp_path / "catalog.sqlite3")
+
+    catalog.store_similarity_fingerprints([record], {record.path: "fingerprint"})
+
+    assert catalog.cached_similarity_fingerprints([record]) == {
+        record.path: "fingerprint"
+    }
+    changed_record = PhotoRecord(
+        path=record.path,
+        root=record.root,
+        extension=record.extension,
+        size_bytes=record.size_bytes + 1,
+        modified_ns=record.modified_ns,
+    )
+    assert catalog.cached_similarity_fingerprints([changed_record]) == {}
+    catalog.remove_photo(record.path)
+    assert catalog.cached_similarity_fingerprints([record]) == {}
+
+
+def test_catalog_stores_discovered_capture_times_without_overwriting_existing(
+    tmp_path: Path,
+) -> None:
+    first_path = tmp_path / "first.jpg"
+    second_path = tmp_path / "second.jpg"
+    Image.new("RGB", (8, 8), "red").save(first_path)
+    Image.new("RGB", (8, 8), "blue").save(second_path)
+    catalog = Catalog(tmp_path / "catalog.sqlite3")
+    catalog.record_scan(tmp_path, scan_directory(tmp_path).records)
+    existing_time = datetime.fromisoformat("2024-01-01T10:00:00")
+    discovered_time = datetime.fromisoformat("2024-01-02T10:00:00")
+    catalog.set_capture_time(first_path.resolve(), existing_time)
+
+    catalog.set_capture_times(
+        {
+            first_path.resolve(): discovered_time,
+            second_path.resolve(): discovered_time,
+        }
+    )
+
+    assert catalog.photo(first_path.resolve()).captured_at == existing_time
+    assert catalog.photo(second_path.resolve()).captured_at == discovered_time
+
+
 def test_catalog_persists_rating_and_collection_state(tmp_path: Path) -> None:
     image = tmp_path / "score.cr3"
     image.write_bytes(b"raw")
@@ -80,6 +573,11 @@ def test_catalog_persists_rating_and_collection_state(tmp_path: Path) -> None:
     assert record is not None
     assert record.rating == 4
     assert record.collection_state == "pending_processing"
+
+    catalog.set_rating(image.resolve(), 0)
+    record = catalog.photo(image.resolve())
+    assert record is not None
+    assert record.rating == 0
 
 
 def test_legacy_importance_migrates_to_five_point_rating(tmp_path: Path) -> None:
@@ -156,6 +654,158 @@ def test_cached_folder_statistics_are_aggregated_in_sqlite(tmp_path: Path) -> No
     catalog.record_scan(tmp_path, scan_directory(tmp_path).records)
 
     assert catalog.folder_stats(tmp_path) == (2, len(b"one") + len(b"second"))
+
+
+def test_folder_stats_cache_round_trip_and_invalidation(tmp_path: Path) -> None:
+    folder = (tmp_path / "folder").resolve()
+    folder.mkdir()
+    catalog = Catalog(tmp_path / "catalog.sqlite3")
+    stats = FolderStats(photo_count=4, video_count=2, total_bytes=12345)
+
+    catalog.store_folder_stats({folder: stats})
+
+    assert catalog.cached_folder_stats([folder]) == {folder: stats}
+    with sqlite3.connect(catalog.database_path) as connection:
+        connection.execute("UPDATE folder_stats_cache SET computed_at = 0")
+    assert catalog.cached_folder_stats([folder]) == {}
+    assert catalog.cached_folder_stats([folder], max_age_seconds=None) == {
+        folder: stats
+    }
+    catalog.invalidate_folder_stats([folder])
+    assert catalog.cached_folder_stats([folder]) == {}
+
+
+def test_removing_photo_invalidates_folder_stats_for_ancestors(
+    tmp_path: Path,
+) -> None:
+    folder = (tmp_path / "folder").resolve()
+    folder.mkdir()
+    photo = folder / "one.jpg"
+    photo.write_bytes(b"image")
+    catalog = Catalog(tmp_path / "catalog.sqlite3")
+    catalog.record_scan(folder, scan_directory(folder).records)
+    stats = FolderStats(photo_count=1, total_bytes=len(b"image"))
+    catalog.store_folder_stats({folder: stats, tmp_path.resolve(): stats})
+
+    catalog.remove_photo(photo.resolve())
+
+    assert catalog.cached_folder_stats([folder, tmp_path.resolve()]) == {}
+
+
+def test_scan_directory_uses_cached_folder_stats(tmp_path: Path) -> None:
+    root = (tmp_path / "photos").resolve()
+    child = (root / "child").resolve()
+    child.mkdir(parents=True)
+    (child / "one.jpg").write_bytes(b"image")
+    cached = FolderStats(photo_count=99, video_count=3, total_bytes=999999)
+
+    result = scan_directory(
+        root,
+        folder_stats_cache=lambda _directories: {child: cached},
+        calculate_stats=False,
+    )
+
+    assert result.folder_stats[child] == cached
+
+
+def test_scan_directory_can_skip_statistics_calculation(tmp_path: Path) -> None:
+    root = (tmp_path / "photos").resolve()
+    child = (root / "child").resolve()
+    child.mkdir(parents=True)
+    (root / "one.jpg").write_bytes(b"image")
+    (root / "clip.mp4").write_bytes(b"video")
+    (child / "two.jpg").write_bytes(b"child")
+
+    result = scan_directory(root, calculate_stats=False)
+
+    assert len(result.records) == 1
+    assert result.folder_stats == {}
+    assert result.root_stats == FolderStats()
+    assert result.computed_folder_stats == {}
+    assert result.direct_video_count == 1
+
+
+def test_scan_directory_reports_progress_for_traversed_folders(
+    tmp_path: Path,
+) -> None:
+    root = (tmp_path / "photos").resolve()
+    child = (root / "child").resolve()
+    grandchild = (child / "grandchild").resolve()
+    grandchild.mkdir(parents=True)
+    visited: list[Path] = []
+
+    scan_directory(root, progress=visited.append)
+
+    assert root in visited
+    assert child in visited
+    assert grandchild in visited
+
+
+def test_scan_directory_stops_when_cancelled(tmp_path: Path) -> None:
+    root = (tmp_path / "photos").resolve()
+    child = root / "child"
+    child.mkdir(parents=True)
+    (child / "one.jpg").write_bytes(b"image")
+    token = CancellationToken()
+
+    def cancel_on_root(path: Path) -> None:
+        if path == root:
+            token.cancel()
+
+    with pytest.raises(OperationCancelled):
+        scan_directory(
+            root,
+            calculate_stats=True,
+            progress=cancel_on_root,
+            token=token,
+        )
+
+
+def test_folder_stats_lines_only_include_existing_media_types() -> None:
+    assert folder_stats_lines(
+        FolderStats(photo_count=12, video_count=3, total_bytes=2048)
+    ) == ("照片 12", "视频 3", "2.0 KB")
+    assert folder_stats_lines(
+        FolderStats(photo_count=5, video_count=0, total_bytes=512)
+    ) == ("照片 5", "512 B")
+    assert folder_stats_lines(
+        FolderStats(photo_count=0, video_count=2, total_bytes=1024)
+    ) == ("视频 2", "1.0 KB")
+    assert folder_stats_lines(FolderStats()) == ("空文件夹", "0 B")
+
+
+def test_compute_histogram_returns_rgb_channels(tmp_path: Path) -> None:
+    image_path = tmp_path / "histogram.png"
+    image = Image.new("RGB", (4, 2))
+    image.putdata(
+        [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 255),
+            (0, 0, 0),
+            (128, 64, 32),
+            (64, 128, 192),
+            (10, 20, 30),
+        ]
+    )
+    image.save(image_path)
+
+    histogram = compute_histogram(image_path)
+
+    assert len(histogram.red) == 256
+    assert len(histogram.green) == 256
+    assert len(histogram.blue) == 256
+    assert sum(histogram.red) == 8
+    assert sum(histogram.green) == 8
+    assert sum(histogram.blue) == 8
+
+
+def test_image_dimensions_reads_source_resolution(tmp_path: Path) -> None:
+    image_path = tmp_path / "dimensions.jpg"
+    Image.new("RGB", (40, 24), "white").save(image_path)
+
+    assert image_dimensions(image_path) == (40, 24)
 
 
 def test_lightroom_bridge_writes_request_and_reads_ack(

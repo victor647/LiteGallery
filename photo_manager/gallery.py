@@ -19,21 +19,26 @@ from PySide6.QtWidgets import (
     QLabel,
     QListView,
     QPushButton,
+    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
     QVBoxLayout,
 )
 
-from .models import PhotoRecord
+from .histogram import HistogramData, compute_histogram
+from .models import FolderStats, PhotoRecord
 from .previews import create_preview, preview_cache_path
 from .workers import Worker
+from .zoomable import ZoomableImageWidget
 
 PATH_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 DIRECTORY_ROLE = PATH_ROLE + 1
 RECORD_ROLE = PATH_ROLE + 2
 THUMBNAIL_ROLE = PATH_ROLE + 3
+DIRECTORY_STATS_ROLE = PATH_ROLE + 4
+RESOLUTION_ROLE = PATH_ROLE + 5
 CARD_SIZE = QSize(170, 85)
-MAX_CARD_SIZE = QSize(340, 170)
+MAX_CARD_SIZE = QSize(340, 216)
 
 
 def _format_bytes(size: int) -> str:
@@ -45,13 +50,29 @@ def _format_bytes(size: int) -> str:
     return f"{size} B"
 
 
+def folder_stats_lines(stats: FolderStats) -> tuple[str, ...]:
+    lines: list[str] = []
+    if stats.photo_count:
+        lines.append(f"照片 {stats.photo_count:,}")
+    if stats.video_count:
+        lines.append(f"视频 {stats.video_count:,}")
+    if not lines:
+        lines.append("空文件夹")
+    lines.append(_format_bytes(stats.total_bytes))
+    return tuple(lines)
+
+
 class PhotoCardDelegate(QStyledItemDelegate):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.card_size = CARD_SIZE
+        self.title_point_size = 8
+        self.body_point_size = 6
 
     def set_card_size(self, size: QSize) -> None:
         self.card_size = QSize(size)
+        self.title_point_size = max(8, min(13, size.height() // 14))
+        self.body_point_size = max(6, self.title_point_size - 2)
 
     def sizeHint(self, option, index) -> QSize:
         return self.card_size
@@ -66,11 +87,12 @@ class PhotoCardDelegate(QStyledItemDelegate):
         painter.setPen(QPen(QColor("#3f7fc4") if selected else QColor("#d4d7dc"), 1))
         painter.drawRoundedRect(rect, 7, 7)
 
+        thumbnail_side = max(1, rect.height() - 10)
         thumbnail_rect = QRect(
             rect.x() + 5,
-            rect.y() + 5,
-            int((rect.width() - 15) * 0.4),
-            rect.height() - 10,
+            rect.y() + (rect.height() - thumbnail_side) // 2,
+            thumbnail_side,
+            thumbnail_side,
         )
         pixmap = index.data(THUMBNAIL_ROLE)
         if not isinstance(pixmap, QPixmap):
@@ -109,7 +131,11 @@ class PhotoCardDelegate(QStyledItemDelegate):
         if index.data(DIRECTORY_ROLE):
             path_text = index.data(PATH_ROLE)
             folder_name = str(path_text).replace("/", "\\").rsplit("\\", 1)[-1]
-            rows = (folder_name, "子文件夹", "双击进入")
+            stats = index.data(DIRECTORY_STATS_ROLE)
+            if isinstance(stats, FolderStats):
+                rows = (folder_name, *folder_stats_lines(stats))
+            else:
+                rows = (folder_name, "未扫描")
         else:
             record = index.data(RECORD_ROLE)
             captured = (
@@ -117,27 +143,42 @@ class PhotoCardDelegate(QStyledItemDelegate):
                 if record and record.captured_at
                 else "拍摄时间未知"
             )
-            rating = f"{record.rating} 分" if record and record.rating else "未评分"
+            resolution = index.data(RESOLUTION_ROLE)
+            if (
+                isinstance(resolution, (tuple, list))
+                and len(resolution) == 2
+            ):
+                resolution_text = f"{resolution[0]} × {resolution[1]}"
+            else:
+                resolution_text = "分辨率未知"
             if record and record.exposure_issue:
-                rating += f" · {record.exposure_issue}"
+                resolution_text += f" · {record.exposure_issue}"
             rows = (
                 captured,
-                rating,
+                resolution_text,
                 _format_bytes(record.size_bytes) if record else "",
+            )
+            rating_value = (
+                int(record.rating)
+                if record and 1 <= record.rating <= 5
+                else 0
             )
 
         right_left = thumbnail_rect.right() + 10
+        badge_size = max(16, min(26, rect.height() // 4))
         text_rect = QRect(
             right_left,
             rect.y() + 10,
             rect.right() - right_left - 8,
             rect.height() - 20,
         )
-        base_font = QFont(painter.font())
-        base_font.setPointSize(max(8, base_font.pointSize()))
-        painter.setFont(base_font)
-        line_height = max(22, text_rect.height() // 3)
+        title_font = QFont(painter.font())
+        title_font.setPointSize(self.title_point_size)
+        body_font = QFont(title_font)
+        body_font.setPointSize(self.body_point_size)
+        line_height = max(12, text_rect.height() // max(1, len(rows)))
         for row, text in enumerate(rows):
+            painter.setFont(title_font if row == 0 else body_font)
             line_rect = QRect(
                 text_rect.x(),
                 text_rect.y() + row * line_height,
@@ -152,7 +193,42 @@ class PhotoCardDelegate(QStyledItemDelegate):
                     text, Qt.TextElideMode.ElideRight, line_rect.width()
                 ),
             )
+        if not index.data(DIRECTORY_ROLE) and rating_value:
+            badge_rect = QRect(
+                rect.right() - badge_size - 5,
+                rect.bottom() - badge_size - 5,
+                badge_size,
+                badge_size,
+            )
+            badge_font = QFont(body_font)
+            badge_font.setPointSize(max(7, self.body_point_size + 1))
+            badge_font.setBold(True)
+            painter.setFont(badge_font)
+            painter.setPen(QColor("#111111"))
+            painter.drawText(
+                badge_rect,
+                Qt.AlignmentFlag.AlignCenter,
+                str(rating_value),
+            )
         painter.restore()
+
+
+class PhotoPreviewPane(ZoomableImageWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(QSize(240, 180))
+        self.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Ignored,
+        )
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.clear_preview()
+
+    def clear_preview(self, text: str = "选择一张照片以预览") -> None:
+        self.set_message(text)
+
+    def set_preview_pixmap(self, pixmap: QPixmap) -> None:
+        self.set_image(None, pixmap, reset_view=True)
 
 
 class ZoneFilterProxyModel(QSortFilterProxyModel):
@@ -179,6 +255,7 @@ class ZoneFilterProxyModel(QSortFilterProxyModel):
 class GalleryView(QListView):
     viewportChanged = Signal()
     focusEntered = Signal()
+    blankClicked = Signal()
     ratingRequested = Signal(int)
     processingRequested = Signal()
     deleteRequested = Signal()
@@ -190,6 +267,10 @@ class GalleryView(QListView):
 
     def keyPressEvent(self, event) -> None:
         key = int(event.key())
+        if key == int(Qt.Key.Key_0):
+            self.ratingRequested.emit(0)
+            event.accept()
+            return
         if int(Qt.Key.Key_1) <= key <= int(Qt.Key.Key_5):
             self.ratingRequested.emit(key - int(Qt.Key.Key_0))
             event.accept()
@@ -207,6 +288,16 @@ class GalleryView(QListView):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        index = self.indexAt(event.position().toPoint())
+        super().mousePressEvent(event)
+        if not index.isValid():
+            self.clearSelection()
+            selection_model = self.selectionModel()
+            if selection_model is not None:
+                selection_model.clearCurrentIndex()
+            self.blankClicked.emit()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -237,18 +328,19 @@ class PhotoViewerDialog(QDialog):
         self.index = start_index
         self.thread_pool = thread_pool
         self._pending: set[Path] = set()
-        self._pixmap = QPixmap()
+        self._preview_workers: set[Worker] = set()
+        self._histogram_request_id = 0
 
         self.setWindowTitle("LiteGallery 照片查看器")
         self.resize(1280, 850)
         self.setMinimumSize(640, 480)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-        self.image = QLabel()
-        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image.setStyleSheet("background: #111; color: #ddd;")
+        self.image = ZoomableImageWidget()
         self.image.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.title = QLabel()
+        self.zoom_hint = QLabel("滚轮缩放 · 拖动平移 · 双击复位")
+        self.zoom_hint.setStyleSheet("color: #68717d;")
         self.position = QLabel()
         self.position.setAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -267,6 +359,7 @@ class PhotoViewerDialog(QDialog):
         controls.addWidget(previous)
         controls.addWidget(next_button)
         controls.addWidget(self.title, 1)
+        controls.addWidget(self.zoom_hint)
         controls.addWidget(self.position)
         controls.addWidget(close_button)
 
@@ -280,6 +373,10 @@ class PhotoViewerDialog(QDialog):
 
     def keyPressEvent(self, event) -> None:
         key = int(event.key())
+        if key == int(Qt.Key.Key_0):
+            self.ratingRequested.emit(0)
+            event.accept()
+            return
         if int(Qt.Key.Key_1) <= key <= int(Qt.Key.Key_5):
             self.ratingRequested.emit(key - int(Qt.Key.Key_0))
             event.accept()
@@ -294,6 +391,18 @@ class PhotoViewerDialog(QDialog):
             return
         if event.key() == Qt.Key.Key_Backspace:
             self.restoreRequested.emit()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.image.zoom_by(1.25)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Minus:
+            self.image.zoom_by(0.8)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Home:
+            self.image.reset_view()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Left:
@@ -317,10 +426,6 @@ class PhotoViewerDialog(QDialog):
         self.records[self.index] = record
         self._update_title()
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self.update_image()
-
     def show_previous(self) -> None:
         if self.records:
             self.index = (self.index - 1) % len(self.records)
@@ -336,22 +441,30 @@ class PhotoViewerDialog(QDialog):
         source = record.rendered_path or record.path
         self._update_title()
         self.position.setText(f"{self.index + 1} / {len(self.records)}")
+        self._histogram_request_id += 1
+        self.image.set_histogram_message("正在计算直方图…")
+        self.image.set_message(
+            "正在载入预览…",
+            source=source,
+            reset_view=True,
+        )
 
         try:
             quick_preview = preview_cache_path(source, self.QUICK_PREVIEW_EDGE)
             if quick_preview.is_file():
-                self.set_preview(quick_preview)
-            else:
-                self._pixmap = QPixmap()
-                self.image.setText("正在载入预览…")
+                self.set_preview(quick_preview, reset_view=False)
             cached = preview_cache_path(source, self.PREVIEW_EDGE)
             if cached.is_file():
-                self.set_preview(cached)
+                self.set_preview(cached, reset_view=False)
+                self.request_histogram(cached)
                 self.preload_neighbours()
                 return
         except OSError:
-            self._pixmap = QPixmap()
-            self.image.setText("正在载入预览…")
+            self.image.set_message(
+                "正在载入预览…",
+                source=source,
+                reset_view=False,
+            )
         self.queue_preview(source)
         self.preload_neighbours()
 
@@ -378,10 +491,65 @@ class PhotoViewerDialog(QDialog):
                 return source, None, str(error)
 
         worker = Worker(load)
-        worker.signals.finished.connect(self.preview_loaded)
+        self._preview_workers.add(worker)
+        worker.signals.finished.connect(
+            lambda result, active_worker=worker: self.preview_loaded(
+                result,
+                active_worker,
+            )
+        )
+        worker.signals.failed.connect(
+            lambda _message, active_worker=worker: (
+                self._preview_workers.discard(active_worker)
+            )
+        )
         self.thread_pool.start(worker)
 
-    def preview_loaded(self, result: tuple[Path, Path | None, str | None]) -> None:
+    def request_histogram(self, preview_path: Path) -> None:
+        self._histogram_request_id += 1
+        request_id = self._histogram_request_id
+        self.image.set_histogram_message("正在计算直方图…")
+
+        def load() -> tuple[int, HistogramData]:
+            return request_id, compute_histogram(preview_path)
+
+        worker = Worker(load)
+        self._preview_workers.add(worker)
+        worker.signals.finished.connect(
+            lambda result, active_worker=worker: self.histogram_loaded(
+                result,
+                active_worker,
+            )
+        )
+        worker.signals.failed.connect(
+            lambda _message, request_id=request_id, active_worker=worker: (
+                self.histogram_failed(request_id, active_worker)
+            )
+        )
+        self.thread_pool.start(worker)
+
+    def histogram_loaded(
+        self,
+        result: tuple[int, HistogramData],
+        worker: Worker,
+    ) -> None:
+        self._preview_workers.discard(worker)
+        request_id, data = result
+        if request_id != self._histogram_request_id:
+            return
+        self.image.set_histogram_data(data)
+
+    def histogram_failed(self, request_id: int, worker: Worker) -> None:
+        self._preview_workers.discard(worker)
+        if request_id == self._histogram_request_id:
+            self.image.set_histogram_message("直方图不可用")
+
+    def preview_loaded(
+        self,
+        result: tuple[Path, Path | None, str | None],
+        worker: Worker,
+    ) -> None:
+        self._preview_workers.discard(worker)
         source, image_path, error = result
         self._pending.discard(source)
         if not self.records:
@@ -390,10 +558,16 @@ class PhotoViewerDialog(QDialog):
         if (current.rendered_path or current.path) != source:
             return
         if image_path is None:
-            self._pixmap = QPixmap()
-            self.image.setText(f"无法载入预览：{error}")
+            if self._histogram_request_id:
+                self.image.set_histogram_message("直方图不可用")
+            self.image.set_message(
+                f"无法载入预览：{error}",
+                source=source,
+                reset_view=False,
+            )
             return
-        self.set_preview(image_path)
+        self.set_preview(image_path, reset_view=False)
+        self.request_histogram(image_path)
 
     def preload_neighbours(self) -> None:
         if len(self.records) < 2:
@@ -411,17 +585,15 @@ class PhotoViewerDialog(QDialog):
                 continue
             self.queue_preview(source)
 
-    def set_preview(self, path: Path) -> None:
-        self._pixmap = QPixmap(str(path))
-        self.update_image()
-
-    def update_image(self) -> None:
-        if self._pixmap.isNull():
-            return
-        self.image.setPixmap(
-            self._pixmap.scaled(
-                self.image.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+    def set_preview(self, path: Path, reset_view: bool) -> None:
+        pixmap = QPixmap(str(path))
+        current = self.records[self.index]
+        source = current.rendered_path or current.path
+        if pixmap.isNull():
+            self.image.set_message(
+                "无法载入预览",
+                source=source,
+                reset_view=False,
             )
-        )
+            return
+        self.image.set_image(source, pixmap, reset_view=reset_view)

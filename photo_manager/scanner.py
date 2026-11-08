@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 
 import rawpy
 from PIL import ExifTags, Image
 
-from .models import PhotoRecord, ScanResult
+from .cancellation import CancellationToken
+from .models import FolderStats, PhotoRecord, ScanResult
 
-
-SUPPORTED_EXTENSIONS = {
+PHOTO_EXTENSIONS = {
     ".cr2",
     ".cr3",
     ".dng",
@@ -22,61 +24,255 @@ SUPPORTED_EXTENSIONS = {
     ".tif",
     ".tiff",
 }
+VIDEO_EXTENSIONS = {
+    ".3gp",
+    ".avi",
+    ".m2ts",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".mts",
+    ".webm",
+    ".wmv",
+}
+SUPPORTED_EXTENSIONS = PHOTO_EXTENSIONS
 RAW_EXTENSIONS = {".cr2", ".cr3", ".dng", ".nef"}
 
 
-def read_capture_time(path: Path) -> datetime | None:
-    if path.suffix.lower() in RAW_EXTENSIONS:
-        try:
-            with rawpy.imread(str(path)) as raw:
-                timestamp = raw.metadata.timestamp
-            return datetime.fromtimestamp(timestamp) if timestamp else None
-        except Exception:
-            return None
-
-    try:
-        with Image.open(path) as image:
-            exif = image.getexif()
-            exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
-            for value in (
-                exif_ifd.get(36867),
-                exif_ifd.get(36868),
-                exif.get(306),
-            ):
-                if not value:
-                    continue
-                try:
-                    return datetime.strptime(str(value), "%Y:%m:%d %H:%M:%S")
-                except ValueError:
-                    continue
-    except (OSError, ValueError, TypeError):
-        return None
-    return None
-
-
-def scan_directory(
-    root: Path,
-    known_records: tuple[PhotoRecord, ...] | list[PhotoRecord] = (),
-) -> ScanResult:
+def list_child_directories(root: Path) -> tuple[Path, ...]:
     root = root.expanduser().resolve()
-    if not root.is_dir():
-        raise NotADirectoryError(f"目录不存在：{root}")
-
-    records: list[PhotoRecord] = []
     directories: list[Path] = []
-    errors: list[str] = []
-    known = {str(record.path).casefold(): record for record in known_records}
-
     try:
         with os.scandir(root) as entries:
             for entry in entries:
                 try:
                     if entry.is_dir(follow_symlinks=False):
                         directories.append(Path(entry.path).resolve())
-                    elif (
-                        entry.is_file(follow_symlinks=False)
-                        and Path(entry.name).suffix.lower() in SUPPORTED_EXTENSIONS
-                    ):
+                except OSError:
+                    continue
+    except OSError:
+        return ()
+    directories.sort(key=lambda path: path.name.casefold())
+    return tuple(directories)
+
+
+def read_capture_time(path: Path) -> datetime | None:
+    if path.suffix.lower() in RAW_EXTENSIONS:
+        try:
+            with rawpy.imread(str(path)) as raw:
+                for attribute in ("other", "metadata"):
+                    metadata = getattr(raw, attribute, None)
+                    timestamp = getattr(metadata, "timestamp", None)
+                    if isinstance(timestamp, datetime):
+                        if timestamp.year > 1970:
+                            return timestamp
+                    elif isinstance(timestamp, (int, float)) and timestamp > 0:
+                        return datetime.fromtimestamp(timestamp)
+
+                thumbnail = raw.extract_thumb()
+            if thumbnail.format == rawpy.ThumbFormat.JPEG:
+                with Image.open(BytesIO(thumbnail.data)) as image:
+                    return _read_exif_capture_time(image)
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            TypeError,
+            rawpy.LibRawError,
+            Image.DecompressionBombError,
+        ):
+            return None
+        return None
+
+    try:
+        with Image.open(path) as image:
+            return _read_exif_capture_time(image)
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _read_exif_capture_time(image: Image.Image) -> datetime | None:
+    exif = image.getexif()
+    try:
+        exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+    except (KeyError, TypeError, ValueError):
+        exif_ifd = {}
+    for value in (
+        exif_ifd.get(36867),
+        exif_ifd.get(36868),
+        exif.get(36867),
+        exif.get(36868),
+        exif.get(306),
+    ):
+        if not value:
+            continue
+        try:
+            return datetime.strptime(str(value), "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            continue
+    return None
+
+
+def scan_folder_stats(
+    folder: Path,
+    recursive: bool = True,
+    progress: Callable[[Path], None] | None = None,
+    token: CancellationToken | None = None,
+) -> FolderStats:
+    photo_count = 0
+    video_count = 0
+    total_bytes = 0
+    pending = [folder]
+    while pending:
+        current = pending.pop()
+        if token is not None:
+            token.check()
+        if progress is not None:
+            progress(current)
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if token is not None:
+                        token.check()
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if recursive:
+                                pending.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        suffix = Path(entry.name).suffix.lower()
+                        if suffix in PHOTO_EXTENSIONS:
+                            photo_count += 1
+                        elif suffix in VIDEO_EXTENSIONS:
+                            video_count += 1
+                        else:
+                            continue
+                        total_bytes += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return FolderStats(
+        photo_count=photo_count,
+        total_bytes=total_bytes,
+        video_count=video_count,
+    )
+
+
+def scan_folder_tree_stats(
+    folder: Path,
+    progress: Callable[[Path], None] | None = None,
+    token: CancellationToken | None = None,
+) -> tuple[dict[Path, FolderStats], FolderStats]:
+    direct_stats: dict[Path, FolderStats] = {}
+    children: dict[Path, list[Path]] = {}
+    totals: dict[Path, FolderStats] = {}
+    stack: list[tuple[Path, bool]] = [(folder, False)]
+
+    while stack:
+        if token is not None:
+            token.check()
+        current, expanded = stack.pop()
+        if not expanded:
+            if progress is not None:
+                progress(current)
+            photo_count = 0
+            video_count = 0
+            total_bytes = 0
+            subdirectories: list[Path] = []
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if token is not None:
+                            token.check()
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                subdirectories.append(Path(entry.path))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            suffix = Path(entry.name).suffix.lower()
+                            if suffix in PHOTO_EXTENSIONS:
+                                photo_count += 1
+                            elif suffix in VIDEO_EXTENSIONS:
+                                video_count += 1
+                            else:
+                                continue
+                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            direct_stats[current] = FolderStats(
+                photo_count=photo_count,
+                total_bytes=total_bytes,
+                video_count=video_count,
+            )
+            children[current] = subdirectories
+            stack.append((current, True))
+            for child in reversed(subdirectories):
+                stack.append((child, False))
+            continue
+
+        total = direct_stats[current]
+        for child in children[current]:
+            child_total = totals.get(child)
+            if child_total is None:
+                continue
+            total = FolderStats(
+                photo_count=total.photo_count + child_total.photo_count,
+                total_bytes=total.total_bytes + child_total.total_bytes,
+                video_count=total.video_count + child_total.video_count,
+            )
+        totals[current] = total
+
+    return totals, direct_stats.get(folder, FolderStats())
+
+
+def scan_directory(
+    root: Path,
+    known_records: tuple[PhotoRecord, ...] | list[PhotoRecord] = (),
+    folder_stats_cache: (
+        Callable[[tuple[Path, ...]], Mapping[Path, FolderStats]] | None
+    ) = None,
+    progress: Callable[[Path], None] | None = None,
+    calculate_stats: bool = True,
+    token: CancellationToken | None = None,
+) -> ScanResult:
+    root = root.expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"目录不存在：{root}")
+    if token is not None:
+        token.check()
+
+    records: list[PhotoRecord] = []
+    directories: list[Path] = []
+    errors: list[str] = []
+    video_count = 0
+    known = {str(record.path).casefold(): record for record in known_records}
+
+    if progress is not None:
+        progress(root)
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if token is not None:
+                    token.check()
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        directories.append(Path(entry.path).resolve())
+                    elif entry.is_file(follow_symlinks=False):
+                        suffix = Path(entry.name).suffix.lower()
+                        if suffix in VIDEO_EXTENSIONS:
+                            video_count += 1
+                            continue
+                        if suffix not in PHOTO_EXTENSIONS:
+                            continue
                         stat = entry.stat(follow_symlinks=False)
                         path = Path(entry.path).resolve()
                         old_record = known.get(str(path).casefold())
@@ -120,9 +316,34 @@ def scan_directory(
 
     records.sort(key=lambda record: record.path.name.casefold())
     directories.sort(key=lambda path: path.name.casefold())
+    if calculate_stats:
+        computed_folder_stats, root_stats = scan_folder_tree_stats(
+            root,
+            progress=progress,
+            token=token,
+        )
+        folder_stats = {
+            directory: computed_folder_stats.get(directory, FolderStats())
+            for directory in directories
+        }
+    else:
+        cached_stats = (
+            folder_stats_cache(tuple(directories)) if folder_stats_cache else {}
+        )
+        folder_stats = {
+            directory: cached_stats[directory]
+            for directory in directories
+            if directory in cached_stats
+        }
+        computed_folder_stats = {}
+        root_stats = FolderStats()
     return ScanResult(
         root=root,
         records=tuple(records),
         errors=tuple(errors),
         directories=tuple(directories),
+        folder_stats=folder_stats,
+        root_stats=root_stats,
+        computed_folder_stats=computed_folder_stats,
+        direct_video_count=video_count,
     )

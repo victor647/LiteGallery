@@ -30,7 +30,7 @@ try {
         --add-data "lightroom_plugin;lightroom_plugin" `
         --collect-all rawpy `
         --collect-all psd_tools `
-        run_litegallery.py
+        main.py
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed."
     }

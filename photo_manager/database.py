@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
+import time
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import ExportPreset, PhotoRecord
+from .models import ExportPreset, FolderStats, PhotoRecord
 from .paths import app_data_dir
 
 
@@ -75,6 +77,21 @@ class Catalog:
                 );
                 INSERT OR IGNORE INTO rating_exports(rating, max_edge) VALUES
                     (1, 1280), (2, 1920), (3, 2560), (4, 3840), (5, NULL);
+
+                CREATE TABLE IF NOT EXISTS folder_stats_cache (
+                    path TEXT PRIMARY KEY COLLATE NOCASE,
+                    photo_count INTEGER NOT NULL,
+                    video_count INTEGER NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    computed_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS similarity_cache (
+                    path TEXT PRIMARY KEY COLLATE NOCASE,
+                    size_bytes INTEGER NOT NULL,
+                    modified_ns INTEGER NOT NULL,
+                    fingerprint TEXT NOT NULL
+                );
                 """
             )
             columns = {
@@ -301,6 +318,153 @@ class Catalog:
             ).fetchone()
         return int(row["photo_count"]), int(row["total_bytes"])
 
+    def cached_similarity_fingerprints(
+        self, records: Iterable[PhotoRecord]
+    ) -> dict[Path, str]:
+        records_by_path = {
+            str(record.path).casefold(): record for record in records
+        }
+        paths = tuple(str(record.path) for record in records_by_path.values())
+        if not paths:
+            return {}
+        fingerprints: dict[Path, str] = {}
+        with self._connect() as connection:
+            for start in range(0, len(paths), 500):
+                chunk = paths[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = connection.execute(
+                    f"""
+                    SELECT path, size_bytes, modified_ns, fingerprint
+                    FROM similarity_cache
+                    WHERE path IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    record = records_by_path.get(row["path"].casefold())
+                    if (
+                        record is not None
+                        and record.size_bytes == row["size_bytes"]
+                        and record.modified_ns == row["modified_ns"]
+                    ):
+                        fingerprints[record.path] = row["fingerprint"]
+        return fingerprints
+
+    def store_similarity_fingerprints(
+        self,
+        records: Iterable[PhotoRecord],
+        fingerprints: Mapping[Path, str],
+    ) -> None:
+        if not fingerprints:
+            return
+        records_by_path = {
+            str(record.path).casefold(): record for record in records
+        }
+        values = []
+        for path, fingerprint in fingerprints.items():
+            record = records_by_path.get(str(path).casefold())
+            if record is not None:
+                values.append(
+                    (
+                        str(record.path),
+                        record.size_bytes,
+                        record.modified_ns,
+                        fingerprint,
+                    )
+                )
+        if not values:
+            return
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO similarity_cache(
+                    path, size_bytes, modified_ns, fingerprint
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    size_bytes = excluded.size_bytes,
+                    modified_ns = excluded.modified_ns,
+                    fingerprint = excluded.fingerprint
+                """,
+                values,
+            )
+
+    def cached_folder_stats(
+        self, paths: Iterable[Path], max_age_seconds: int | None = 3600
+    ) -> dict[Path, FolderStats]:
+        unique_paths = tuple(dict.fromkeys(str(Path(path).resolve()) for path in paths))
+        if not unique_paths:
+            return {}
+        age_clause = ""
+        cutoff: int | None = None
+        if max_age_seconds is not None:
+            cutoff = int(time.time()) - max_age_seconds
+            age_clause = " AND computed_at >= ?"
+        stats: dict[Path, FolderStats] = {}
+        with self._connect() as connection:
+            for start in range(0, len(unique_paths), 500):
+                chunk = unique_paths[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                parameters = (*chunk, cutoff) if cutoff is not None else chunk
+                rows = connection.execute(
+                    f"""
+                    SELECT path, photo_count, video_count, total_bytes
+                    FROM folder_stats_cache
+                    WHERE path IN ({placeholders}){age_clause}
+                    """,
+                    parameters,
+                ).fetchall()
+                for row in rows:
+                    stats[Path(row["path"])] = FolderStats(
+                        photo_count=row["photo_count"],
+                        video_count=row["video_count"],
+                        total_bytes=row["total_bytes"],
+                    )
+        return stats
+
+    def store_folder_stats(self, stats: Mapping[Path, FolderStats]) -> None:
+        if not stats:
+            return
+        computed_at = int(time.time())
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO folder_stats_cache(
+                    path, photo_count, video_count, total_bytes, computed_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    photo_count = excluded.photo_count,
+                    video_count = excluded.video_count,
+                    total_bytes = excluded.total_bytes,
+                    computed_at = excluded.computed_at
+                """,
+                [
+                    (
+                        str(Path(path).resolve()),
+                        folder_stats.photo_count,
+                        folder_stats.video_count,
+                        folder_stats.total_bytes,
+                        computed_at,
+                    )
+                    for path, folder_stats in stats.items()
+                ],
+            )
+
+    @staticmethod
+    def _delete_folder_stats(
+        connection: sqlite3.Connection, paths: Iterable[Path]
+    ) -> None:
+        unique_paths = tuple(dict.fromkeys(str(Path(path).resolve()) for path in paths))
+        if not unique_paths:
+            return
+        connection.executemany(
+            "DELETE FROM folder_stats_cache WHERE path = ?",
+            [(path,) for path in unique_paths],
+        )
+
+    def invalidate_folder_stats(self, paths: Iterable[Path]) -> None:
+        with self._connect() as connection:
+            self._delete_folder_stats(connection, paths)
+
     def set_importance(self, path: Path, importance: str) -> None:
         if importance not in {"important", "unimportant", "unrated"}:
             raise ValueError("无效的重要性标记。")
@@ -356,9 +520,32 @@ class Catalog:
                 (captured_at.isoformat(), str(path)),
             )
 
+    def set_capture_times(self, capture_times: Mapping[Path, datetime]) -> None:
+        if not capture_times:
+            return
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                UPDATE photos SET captured_at = ?
+                WHERE path = ? AND captured_at IS NULL
+                """,
+                [
+                    (captured_at.isoformat(), str(path))
+                    for path, captured_at in capture_times.items()
+                ],
+            )
+
     def remove_photo(self, path: Path) -> None:
+        parent = Path(path).resolve().parent
         with self._connect() as connection:
             connection.execute("DELETE FROM photos WHERE path = ?", (str(path),))
+            connection.execute(
+                "DELETE FROM similarity_cache WHERE path = ?", (str(path),)
+            )
+            self._delete_folder_stats(
+                connection,
+                (parent, *parent.parents),
+            )
 
     def add_operation(
         self,

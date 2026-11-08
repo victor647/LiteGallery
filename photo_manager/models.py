@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -37,11 +37,22 @@ class PhotoRecord:
 
 
 @dataclass(frozen=True)
+class FolderStats:
+    photo_count: int = 0
+    total_bytes: int = 0
+    video_count: int = 0
+
+
+@dataclass(frozen=True)
 class ScanResult:
     root: Path
     records: tuple[PhotoRecord, ...]
     errors: tuple[str, ...]
     directories: tuple[Path, ...] = ()
+    folder_stats: dict[Path, FolderStats] = field(default_factory=dict)
+    root_stats: FolderStats = field(default_factory=FolderStats)
+    computed_folder_stats: dict[Path, FolderStats] = field(default_factory=dict)
+    direct_video_count: int = 0
 
     @property
     def total_bytes(self) -> int:

@@ -5,12 +5,37 @@ use while keeping a fast catalog for RAW, JPG, TIFF, and PSD files.
 
 ## Features
 
-- Scan the current folder only and report image count and total size; double-click child folders to navigate.
+- Opening a folder automatically loads its photos and direct subfolders without calculating folder statistics. Cached summaries are shown when available; otherwise folders are marked as unscanned.
+- Scan the current folder only and report separate photo and video counts plus total size; child folders show recursively aggregated counts and size, and double-click navigates into them.
+- **统计数量与大小** recursively calculates and caches every folder in the current tree, with a progress bar showing the folder being traversed.
+- Navigating to another folder cancels in-flight scans, statistics, thumbnails, similarity analysis, and exports before loading the next folder.
+- Leaving a folder with pending-delete photos asks whether to restore them, delete them, or keep them staged.
 - Browse pictures in an Explorer-style thumbnail grid with capture date and time.
+- Selecting exactly one work-area photo shows a large preview: landscape photos use the lower half of the work area, portrait photos are centered to the right while both work and pending areas narrow, and no preview is shown for zero or multiple selections. Clicking empty space or a folder clears the selection.
+- Select multiple photos with Ctrl or Shift in any area; rating, staging,
+  restoring, exporting, Lightroom, and Photoshop actions apply only to the
+  current selection.
+- Choose one of four thumbnail sizes from the **查看** menu; larger levels grow the square image area faster than the text area and scale the font up.
 - Double-click a photo to open the viewer; use the left/right arrow keys to move through the current folder.
+- The photo viewer, similarity dialog, and retained preview show a fixed 300×200 RGB histogram overlay in the preview's upper-right corner, computed asynchronously from cached previews.
 - Rate photos from 1 to 5, with per-rating JPEG long-edge limits.
-- Keep retained, pending-delete, and pending-processing areas; Delete stages,
+- Keep work, pending-delete, and pending-processing areas; Delete stages,
   Backspace restores, and purging waits for Lightroom removal acknowledgement.
+- Analyze the work area for visually similar bursts using capture times,
+  filename sequences, and cached thumbnail fingerprints; review each group and
+  compare its photos pair-by-pair with keep-left, keep-right, keep-both, and
+  delete-both choices. Chosen photos are staged for deletion, not immediately
+  removed from disk.
+- Zoom either comparison image with the mouse wheel, pan by dragging, and
+  double-click to reset; a higher-resolution preview loads automatically.
+- The main work-area preview pane and full-screen photo viewer use the same
+  wheel-zoom, drag-to-pan, and double-click-to-reset controls.
+- Configure the minimum visual similarity and the maximum capture-time span for
+  a group (120 seconds by default); photos without a readable capture time can
+  still be compared.
+- Read NEF capture times from rawpy's current or legacy metadata API and fall
+  back to embedded JPEG EXIF; do not group visually similar RAW frames whose
+  recorded exposure values differ by at least 0.25 EV.
 - Apply a luminance-histogram exposure gate to rating-4 exports; use Lightroom
   Classic to render an edited TIFF for preview and final export.
 - Press E on any selected photo to stage it for processing; the rendered TIFF is
@@ -21,7 +46,7 @@ use while keeping a fast catalog for RAW, JPG, TIFF, and PSD files.
   JPEGs; verify output before recycling source RAW/JPG files for ratings 1–4.
 - Preserve RAW files for rating 5 and export at native dimensions by default.
 - Preview PSD composites and manage PSD files alongside other photos.
-- Open the selected original directly in a configured Photoshop executable.
+- Open the selected original in a configured Photoshop executable from **外部编辑 → 在 Photoshop 打开**.
 - Explicitly send selected photos to the active Lightroom Classic Catalog and
   synchronize app-initiated removals through the companion plug-in.
 - Request a temporary 16-bit TIFF rendered from Lightroom edits, preview it,
@@ -45,7 +70,7 @@ $env:TMP = $env:TEMP
 $env:PIP_CACHE_DIR = "S:\Python314\Cache\pip"
 $env:PYINSTALLER_CONFIG_DIR = "S:\Python314\Cache\pyinstaller"
 & $python -m pip install -e ".[dev,build]"
-& $python -m photo_manager
+& $python main.py
 ```
 
 The installer is stored at `S:\Python314\python-3.14.8-amd64.exe`. Runtime,
@@ -62,7 +87,7 @@ Run core tests with:
 
 ## Lightroom Classic setup
 
-1. Start LiteGallery and click **Prepare Lightroom Plugin**.
+1. In LiteGallery, choose **外部编辑 → 准备 Lightroom 插件**.
 2. In Lightroom Classic, open **File → Plug-in Manager → Add**.
 3. Select `%LOCALAPPDATA%\LiteGallery\LightroomPlugin\PhotoManager.lrplugin`.
 4. Keep Lightroom Classic running while sending or removing cataloged photos.
@@ -111,7 +136,7 @@ $env:PYINSTALLER_CONFIG_DIR = "S:\Python314\Cache\pyinstaller"
 & $python -m pip install -e ".[dev,build]"
 & $python -m PyInstaller --noconfirm --clean --windowed --name LiteGallery `
   --add-data "lightroom_plugin;lightroom_plugin" `
-  --collect-all rawpy --collect-all psd_tools run_litegallery.py
+  --collect-all rawpy --collect-all psd_tools main.py
 ```
 
 The command collects the Lightroom plug-in and RAW libraries. ExifTool remains

@@ -57,10 +57,7 @@ def image_dimensions(source: Path) -> tuple[int, int]:
         with rawpy.imread(str(source)) as raw:
             return raw.sizes.width, raw.sizes.height
     if source.suffix.lower() == ".psd":
-        image = PSDImage.open(source).composite()
-        if image is None:
-            raise RuntimeError("PSD 没有可用于读取尺寸的合成图像。")
-        return image.size
+        return PSDImage.open(source).size
     with Image.open(source) as image:
         return ImageOps.exif_transpose(image).size
 
