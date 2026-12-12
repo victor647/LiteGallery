@@ -10,7 +10,7 @@ import rawpy
 from PIL import ExifTags, Image
 
 from .cancellation import CancellationToken
-from .models import FolderStats, PhotoRecord, ScanResult
+from .models import PHOTO_KIND, VIDEO_KIND, FolderStats, PhotoRecord, ScanResult
 
 PHOTO_EXTENSIONS = {
     ".cr2",
@@ -269,9 +269,10 @@ def scan_directory(
                     elif entry.is_file(follow_symlinks=False):
                         suffix = Path(entry.name).suffix.lower()
                         if suffix in VIDEO_EXTENSIONS:
-                            video_count += 1
-                            continue
-                        if suffix not in PHOTO_EXTENSIONS:
+                            media_kind = VIDEO_KIND
+                        elif suffix in PHOTO_EXTENSIONS:
+                            media_kind = PHOTO_KIND
+                        else:
                             continue
                         stat = entry.stat(follow_symlinks=False)
                         path = Path(entry.path).resolve()
@@ -281,6 +282,8 @@ def scan_directory(
                             and old_record.size_bytes == stat.st_size
                             and old_record.modified_ns == stat.st_mtime_ns
                         )
+                        if media_kind == VIDEO_KIND:
+                            video_count += 1
                         records.append(
                             PhotoRecord(
                                 path=path,
@@ -306,6 +309,22 @@ def scan_directory(
                                 ),
                                 exposure_issue=(
                                     old_record.exposure_issue if unchanged and old_record else None
+                                ),
+                                media_kind=media_kind,
+                                duration_ms=(
+                                    old_record.duration_ms
+                                    if unchanged and old_record
+                                    else None
+                                ),
+                                width=(
+                                    old_record.width
+                                    if unchanged and old_record
+                                    else None
+                                ),
+                                height=(
+                                    old_record.height
+                                    if unchanged and old_record
+                                    else None
                                 ),
                             )
                         )

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QMessageBox
 from .cancellation import CancellationToken, OperationCancelled
 from .converter import RAW_EXTENSIONS, export_to_jpeg, image_dimensions
 from .exposure import analyze_exposure
-from .models import ExportPreset, PhotoRecord
+from .models import ExportPreset, PhotoRecord, RatingExportLimit
 from .workers import Worker
 
 
@@ -19,6 +19,7 @@ class ExportPlan:
     destination: Path
     preset: ExportPreset
     max_edge: int | None
+    max_bytes: int | None
     recycle_source: bool
 
 
@@ -33,6 +34,15 @@ class ExportBatch:
     blocked: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
+
+
+def _describe_limits(max_edge: int | None, max_bytes: int | None) -> str:
+    parts: list[str] = []
+    if max_edge is not None:
+        parts.append(f"长边 {max_edge} 像素")
+    if max_bytes is not None:
+        parts.append(f"文件不超过 {max_bytes / (1024 * 1024):.1f} MB")
+    return "、".join(parts) if parts else "原始尺寸和画质"
 
 
 class ExportWorkflowMixin:
@@ -61,7 +71,7 @@ class ExportWorkflowMixin:
             plan = plans[0]
             prompt = (
                 f"{plan.record.path.name}\n"
-                f"将按 {plan.max_edge or '原始尺寸'} 像素长边导出 JPG："
+                f"将按 {_describe_limits(plan.max_edge, plan.max_bytes)} 导出 JPG："
                 f"{plan.destination.name}"
             )
             if plan.recycle_source:
@@ -71,7 +81,10 @@ class ExportWorkflowMixin:
             prompt += "\n\n继续？"
             title = "导出照片"
         else:
-            prompt = f"将顺序导出选中的 {len(plans)} 张照片。"
+            prompt = (
+                f"将按各评分档的尺寸/大小限制顺序导出选中的 "
+                f"{len(plans)} 张照片。"
+            )
             if recycle_count:
                 prompt += (
                     f"\n\n其中 {recycle_count} 张评分低于 5 分的照片"
@@ -99,6 +112,8 @@ class ExportWorkflowMixin:
         self,
         record: PhotoRecord,
     ) -> tuple[ExportPlan | None, str | None]:
+        if record.is_video:
+            return None, "视频请用“提取精彩片段”导出。"
         if self.is_busy(record.path):
             return None, "照片正在处理。"
         if record.rating not in range(1, 6):
@@ -126,9 +141,16 @@ class ExportWorkflowMixin:
             return None, "Lightroom Catalog 同步尚未完成。"
 
         limits = self.catalog.rating_export_limits()
-        max_edge = limits.get(record.rating)
+        limit = limits.get(record.rating, RatingExportLimit())
+        max_edge = limit.max_edge
+        max_bytes = limit.max_bytes
         quality = int(self.settings.value("jpeg_quality", 85))
-        preset = ExportPreset(f"{record.rating} 分", max_edge, quality)
+        preset = ExportPreset(
+            f"{record.rating} 分",
+            max_edge,
+            quality,
+            max_bytes,
+        )
         uses_render = source != record.path
         dimensions: tuple[int, int] | None = None
         if not uses_render and record.extension in {".jpg", ".jpeg"}:
@@ -136,10 +158,12 @@ class ExportWorkflowMixin:
                 dimensions = image_dimensions(record.path)
             except OSError as error:
                 return None, f"无法读取 JPG 尺寸：{error}"
-            if max_edge is None:
+            if max_edge is None and max_bytes is None:
                 return None, "这张 JPG 已是原始尺寸，无需重复导出。"
-            if record.rating < 5 and max(dimensions) <= max_edge:
-                return None, "这张 JPG 已在该评分档的尺寸内。"
+            edge_ok = max_edge is None or max(dimensions) <= max_edge
+            size_ok = max_bytes is None or record.size_bytes <= max_bytes
+            if edge_ok and size_ok:
+                return None, "这张 JPG 已符合该评分档的尺寸和大小限制。"
 
         destination = record.path.with_name(
             f"{record.path.stem}_score{record.rating}.jpg"
@@ -151,9 +175,17 @@ class ExportWorkflowMixin:
             and max_edge is not None
             and max(dimensions) > max_edge
         )
+        recompressed_jpg = (
+            dimensions is not None
+            and max_bytes is not None
+            and record.size_bytes > max_bytes
+        )
         recycle_source = record.rating < 5 and (
             record.extension in RAW_EXTENSIONS
-            or (record.extension in {".jpg", ".jpeg"} and resized_jpg)
+            or (
+                record.extension in {".jpg", ".jpeg"}
+                and (resized_jpg or recompressed_jpg)
+            )
         )
         return (
             ExportPlan(
@@ -162,6 +194,7 @@ class ExportWorkflowMixin:
                 destination=destination,
                 preset=preset,
                 max_edge=max_edge,
+                max_bytes=max_bytes,
                 recycle_source=recycle_source,
             ),
             None,

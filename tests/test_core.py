@@ -13,13 +13,19 @@ import rawpy
 from PIL import Image, ImageDraw
 
 from photo_manager.cancellation import CancellationToken, OperationCancelled
-from photo_manager.converter import convert_raw, image_dimensions
+from photo_manager.converter import convert_raw, export_to_jpeg, image_dimensions
 from photo_manager.database import Catalog
 from photo_manager.exposure import analyze_exposure
+from photo_manager.export_workflow import ExportWorkflowMixin
 from photo_manager.gallery import folder_stats_lines
 from photo_manager.histogram import compute_histogram
 from photo_manager.lightroom_bridge import LightroomBridge
-from photo_manager.models import ExportPreset, FolderStats, PhotoRecord
+from photo_manager.models import (
+    ExportPreset,
+    FolderStats,
+    PhotoRecord,
+    RatingExportLimit,
+)
 from photo_manager.scanner import (
     list_child_directories,
     read_capture_time,
@@ -46,9 +52,11 @@ def test_scan_only_current_folder_and_returns_child_folders(tmp_path: Path) -> N
 
     result = scan_directory(root)
 
-    assert len(result.records) == 1
-    assert result.total_bytes == len(b"raw")
-    assert result.records[0].extension == ".cr3"
+    assert len(result.records) == 2
+    assert result.total_bytes == len(b"raw") + len(b"video")
+    assert result.records[0].extension == ".mp4"
+    assert result.records[0].is_video is True
+    assert result.records[1].extension == ".cr3"
     assert result.directories == (nested.resolve(),)
     assert result.root_stats.photo_count == 1
     assert result.root_stats.video_count == 1
@@ -621,14 +629,48 @@ def test_rating_export_limits_have_expected_defaults(tmp_path: Path) -> None:
     catalog = Catalog(tmp_path / "catalog.sqlite3")
 
     assert catalog.rating_export_limits() == {
-        1: 1280,
-        2: 1920,
-        3: 2560,
-        4: 3840,
-        5: None,
+        1: RatingExportLimit(1280, None),
+        2: RatingExportLimit(1920, None),
+        3: RatingExportLimit(2560, None),
+        4: RatingExportLimit(3840, None),
+        5: RatingExportLimit(None, None),
     }
-    catalog.set_rating_export_limit(4, 3000)
-    assert catalog.rating_export_limits()[4] == 3000
+    catalog.set_rating_export_limit(4, 3000, 2 * 1024 * 1024)
+    assert catalog.rating_export_limits()[4] == RatingExportLimit(
+        3000,
+        2 * 1024 * 1024,
+    )
+    catalog.set_rating_export_limit(3, None, 500_000)
+    assert catalog.rating_export_limits()[3] == RatingExportLimit(
+        None,
+        500_000,
+    )
+    with pytest.raises(ValueError):
+        catalog.set_rating_export_limit(1, None, None)
+    catalog.set_rating_export_limit(5, None, None)
+
+
+def test_legacy_rating_export_limits_gain_size_column(tmp_path: Path) -> None:
+    database_path = tmp_path / "legacy-rating.sqlite3"
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        """
+        CREATE TABLE rating_exports (
+            rating INTEGER PRIMARY KEY,
+            max_edge INTEGER
+        )
+        """
+    )
+    connection.execute(
+        "INSERT INTO rating_exports(rating, max_edge) VALUES (1, 1600)"
+    )
+    connection.commit()
+    connection.close()
+
+    limits = Catalog(database_path).rating_export_limits()
+
+    assert limits[1] == RatingExportLimit(1600, None)
+    assert limits[2] == RatingExportLimit(1920, None)
 
 
 def test_rescan_marks_removed_files_missing_without_erasing_sync_metadata(
@@ -718,7 +760,9 @@ def test_scan_directory_can_skip_statistics_calculation(tmp_path: Path) -> None:
 
     result = scan_directory(root, calculate_stats=False)
 
-    assert len(result.records) == 1
+    assert len(result.records) == 2
+    assert [record.extension for record in result.records] == [".mp4", ".jpg"]
+    assert result.records[0].is_video is True
     assert result.folder_stats == {}
     assert result.root_stats == FolderStats()
     assert result.computed_folder_stats == {}
@@ -868,7 +912,103 @@ def test_export_preset_validation() -> None:
         ExportPreset("Bad", 32, 90).validate()
     with pytest.raises(ValueError):
         ExportPreset("Bad", 1600, 101).validate()
+    with pytest.raises(ValueError):
+        ExportPreset("Bad", 1600, 90, 10).validate()
     ExportPreset("Native", None, 90).validate()
+    ExportPreset("Size", None, 90, 1024).validate()
+
+
+def _write_noise_image(path: Path, size: tuple[int, int] = (320, 240)) -> None:
+    Image.effect_noise(size, 100).convert("RGB").save(path)
+
+
+def test_export_size_limit_lowers_quality_without_resizing(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "noise.png"
+    _write_noise_image(source)
+    baseline = export_to_jpeg(
+        source,
+        tmp_path / "baseline.jpg",
+        ExportPreset("baseline", None, 90),
+    )
+
+    limited = export_to_jpeg(
+        source,
+        tmp_path / "limited.jpg",
+        ExportPreset("limited", None, 90, 20_000),
+    )
+
+    assert limited.stat().st_size <= 20_000
+    assert limited.stat().st_size < baseline.stat().st_size
+    assert image_dimensions(limited) == (320, 240)
+
+
+def test_export_applies_edge_and_size_limits_together(tmp_path: Path) -> None:
+    source = tmp_path / "noise.png"
+    _write_noise_image(source)
+
+    result = export_to_jpeg(
+        source,
+        tmp_path / "both.jpg",
+        ExportPreset("both", 160, 90, 5_000),
+    )
+
+    assert max(image_dimensions(result)) <= 160
+    assert result.stat().st_size <= 5_000
+
+
+def test_export_fails_when_size_limit_cannot_be_met(tmp_path: Path) -> None:
+    source = tmp_path / "noise.png"
+    _write_noise_image(source)
+    destination = tmp_path / "impossible.jpg"
+
+    with pytest.raises(RuntimeError, match="无法将 JPEG"):
+        export_to_jpeg(
+            source,
+            destination,
+            ExportPreset("tiny", None, 90, 1024),
+        )
+
+    assert not destination.exists()
+
+
+class _ExportPlanHost(ExportWorkflowMixin):
+    def __init__(self, catalog: Catalog) -> None:
+        self.catalog = catalog
+        self.settings = SimpleNamespace(
+            value=lambda key, default=None: default,
+        )
+
+    def is_busy(self, path: Path) -> bool:
+        return False
+
+
+def test_export_plan_recycles_jpg_only_after_resizing_or_recompressing(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "noise.jpg"
+    _write_noise_image(source)
+    catalog = Catalog(tmp_path / "catalog.sqlite3")
+    catalog.record_scan(tmp_path, scan_directory(tmp_path).records)
+    catalog.set_rating(source.resolve(), 1)
+    host = _ExportPlanHost(catalog)
+
+    catalog.set_rating_export_limit(1, 1280, 20_000)
+    record = catalog.photo(source.resolve())
+    assert record is not None
+    plan, reason = host._build_export_plan(record)
+    assert reason is None
+    assert plan is not None
+    assert plan.max_bytes == 20_000
+    assert plan.recycle_source is True
+
+    catalog.set_rating_export_limit(1, 1280, 100_000)
+    record = catalog.photo(source.resolve())
+    assert record is not None
+    plan, reason = host._build_export_plan(record)
+    assert plan is None
+    assert reason is not None and "已符合" in reason
 
 
 def test_histogram_endpoint_spikes_flag_exposure(tmp_path: Path) -> None:

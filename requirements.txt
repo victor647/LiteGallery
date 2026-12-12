@@ -3,3 +3,4 @@ rawpy>=0.24
 Pillow>=10.0
 psd-tools>=1.9
 Send2Trash>=1.8
+imageio-ffmpeg>=0.6

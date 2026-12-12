@@ -2,16 +2,27 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QRect, QSize, QSortFilterProxyModel, Qt, Signal
+from PySide6.QtCore import (
+    QModelIndex,
+    QPoint,
+    QRect,
+    QSize,
+    QSortFilterProxyModel,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QIcon,
     QKeySequence,
     QPainter,
     QPen,
     QPixmap,
+    QPolygon,
     QShortcut,
+    QStandardItem,
 )
 from PySide6.QtWidgets import (
     QDialog,
@@ -26,8 +37,9 @@ from PySide6.QtWidgets import (
 )
 
 from .histogram import HistogramData, compute_histogram
-from .models import FolderStats, PhotoRecord
+from .models import PHOTO_KIND, VIDEO_KIND, FolderStats, PhotoRecord
 from .previews import create_preview, preview_cache_path
+from .video_player import VideoPlayerWidget, format_duration
 from .workers import Worker
 from .zoomable import ZoomableImageWidget
 
@@ -48,6 +60,27 @@ def _format_bytes(size: int) -> str:
             return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{size} B"
+
+
+def _duration_text(value_ms: int | None, pad_minutes: bool = True) -> str:
+    if value_ms is None:
+        return ""
+    return format_duration(value_ms, pad_minutes=pad_minutes)
+
+
+def _video_media_text(
+    record: PhotoRecord,
+    resolution: object = None,
+) -> str:
+    parts: list[str] = []
+    if record.width and record.height:
+        parts.append(f"{record.width}×{record.height}")
+    elif isinstance(resolution, (tuple, list)) and len(resolution) == 2:
+        parts.append(f"{resolution[0]} × {resolution[1]}")
+    duration = _duration_text(record.duration_ms)
+    if duration:
+        parts.append(duration)
+    return " · ".join(parts) if parts else "分辨率未知"
 
 
 def folder_stats_lines(stats: FolderStats) -> tuple[str, ...]:
@@ -128,6 +161,7 @@ class PhotoCardDelegate(QStyledItemDelegate):
             )
         painter.restore()
 
+        record: PhotoRecord | None = None
         if index.data(DIRECTORY_ROLE):
             path_text = index.data(PATH_ROLE)
             folder_name = str(path_text).replace("/", "\\").rsplit("\\", 1)[-1]
@@ -144,7 +178,9 @@ class PhotoCardDelegate(QStyledItemDelegate):
                 else "拍摄时间未知"
             )
             resolution = index.data(RESOLUTION_ROLE)
-            if (
+            if record is not None and record.is_video:
+                resolution_text = _video_media_text(record, resolution)
+            elif (
                 isinstance(resolution, (tuple, list))
                 and len(resolution) == 2
             ):
@@ -176,6 +212,13 @@ class PhotoCardDelegate(QStyledItemDelegate):
         title_font.setPointSize(self.title_point_size)
         body_font = QFont(title_font)
         body_font.setPointSize(self.body_point_size)
+        if record is not None and record.is_video:
+            self._paint_video_badge(
+                painter,
+                thumbnail_rect,
+                record,
+                body_font,
+            )
         line_height = max(12, text_rect.height() // max(1, len(rows)))
         for row, text in enumerate(rows):
             painter.setFont(title_font if row == 0 else body_font)
@@ -212,6 +255,63 @@ class PhotoCardDelegate(QStyledItemDelegate):
             )
         painter.restore()
 
+    def _paint_video_badge(
+        self,
+        painter: QPainter,
+        thumbnail_rect: QRect,
+        record: PhotoRecord,
+        body_font: QFont,
+    ) -> None:
+        badge_font = QFont(body_font)
+        badge_font.setPointSize(max(7, self.body_point_size + 1))
+        badge_font.setBold(True)
+        metrics = QFontMetrics(badge_font)
+        text = _duration_text(record.duration_ms, pad_minutes=False)
+        triangle_width = 6
+        padding = 5
+        gap = 4
+        height = max(14, metrics.height() + 4)
+        width = padding * 2 + triangle_width
+        if text:
+            width += gap + metrics.horizontalAdvance(text)
+        width = min(width, max(1, thumbnail_rect.width() - 8))
+        pill = QRect(
+            thumbnail_rect.right() - width - 4,
+            thumbnail_rect.bottom() - height - 4,
+            width,
+            height,
+        )
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 150))
+        painter.drawRoundedRect(pill, height / 2, height / 2)
+        center_y = pill.center().y()
+        left = pill.x() + padding
+        triangle = QPolygon(
+            [
+                QPoint(left, center_y - 4),
+                QPoint(left, center_y + 4),
+                QPoint(left + triangle_width, center_y),
+            ]
+        )
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawPolygon(triangle)
+        if text:
+            painter.setFont(badge_font)
+            painter.setPen(QColor("#ffffff"))
+            text_rect = QRect(
+                left + triangle_width + gap,
+                pill.y(),
+                pill.width() - padding * 2 - triangle_width - gap,
+                pill.height(),
+            )
+            painter.drawText(
+                text_rect,
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                text,
+            )
+        painter.restore()
+
 
 class PhotoPreviewPane(ZoomableImageWidget):
     def __init__(self, parent=None) -> None:
@@ -222,34 +322,125 @@ class PhotoPreviewPane(ZoomableImageWidget):
             QSizePolicy.Policy.Ignored,
         )
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._video_player = VideoPlayerWidget(self)
+        self._video_player.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._video_player.hide()
+        self._video_active = False
         self.clear_preview()
 
-    def clear_preview(self, text: str = "选择一张照片以预览") -> None:
+    @property
+    def video_player(self) -> VideoPlayerWidget:
+        return self._video_player
+
+    def clear_preview(self, text: str = "选择照片或视频以预览") -> None:
+        self._stop_video()
         self.set_message(text)
 
     def set_preview_pixmap(self, pixmap: QPixmap) -> None:
+        self._stop_video()
         self.set_image(None, pixmap, reset_view=True)
+
+    def show_video(self, record: PhotoRecord) -> None:
+        if record is None or not record.is_video:
+            self.clear_preview()
+            return
+        self.clear_histogram()
+        self._video_active = True
+        self._video_player.setGeometry(self.rect())
+        self._video_player.show()
+        self._video_player.raise_()
+        source = record.rendered_path
+        if source is None or not source.is_file():
+            source = record.path
+        self._video_player.set_status_text("正在载入视频…")
+        self._video_player.set_source(source)
+
+    def clear_video(self) -> None:
+        was_active = self._video_active
+        self._stop_video()
+        if was_active:
+            self.set_message("选择照片或视频以预览")
+
+    def _stop_video(self) -> None:
+        self._video_player.clear()
+        self._video_player.hide()
+        self._video_active = False
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._video_player.setGeometry(self.rect())
 
 
 class ZoneFilterProxyModel(QSortFilterProxyModel):
     def __init__(self, collection_state: str, parent=None) -> None:
         super().__init__(parent)
         self.collection_state = collection_state
+        self.media_kind_filter: str | None = None
+
+    def set_media_kind_filter(self, kind: str | None) -> None:
+        """Show only photos or only videos; None shows every media file."""
+        if kind not in {None, PHOTO_KIND, VIDEO_KIND}:
+            kind = None
+        if kind == self.media_kind_filter:
+            return
+        self.media_kind_filter = kind
+        self.invalidateRowsFilter()
+
+    def _item_in_zone(self, item: QStandardItem) -> bool:
+        if item.data(DIRECTORY_ROLE):
+            return self.collection_state == "retained"
+        record = item.data(RECORD_ROLE)
+        return (
+            record is not None
+            and record.collection_state == self.collection_state
+        )
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         source_index = self.sourceModel().index(source_row, 0, source_parent)
         item = self.sourceModel().itemFromIndex(source_index)
         if item is None:
             return False
-        if item.data(DIRECTORY_ROLE):
-            in_zone = self.collection_state == "retained"
-        else:
+        if not self._item_in_zone(item):
+            return False
+        if self.media_kind_filter is not None:
+            if item.data(DIRECTORY_ROLE):
+                return False
             record = item.data(RECORD_ROLE)
-            in_zone = (
-                record is not None
-                and record.collection_state == self.collection_state
-            )
-        return in_zone and super().filterAcceptsRow(source_row, source_parent)
+            if (
+                record is None
+                or record.media_kind != self.media_kind_filter
+            ):
+                return False
+        return super().filterAcceptsRow(source_row, source_parent)
+
+    def item_counts(self) -> tuple[int, int, int]:
+        """Count photos, videos and folders in this zone.
+
+        The media-kind filter is ignored so the zone header keeps showing totals,
+        while the search text filter is still honored.
+        """
+        source_model = self.sourceModel()
+        if source_model is None:
+            return (0, 0, 0)
+        photos = videos = folders = 0
+        parent = QModelIndex()
+        for row in range(source_model.rowCount()):
+            item = source_model.itemFromIndex(source_model.index(row, 0, parent))
+            if item is None or not self._item_in_zone(item):
+                continue
+            if not QSortFilterProxyModel.filterAcceptsRow(self, row, parent):
+                continue
+            if item.data(DIRECTORY_ROLE):
+                folders += 1
+                continue
+            record = item.data(RECORD_ROLE)
+            if record is None:
+                continue
+            if record.is_video:
+                videos += 1
+            else:
+                photos += 1
+        return (photos, videos, folders)
 
 
 class GalleryView(QListView):
@@ -338,6 +529,9 @@ class PhotoViewerDialog(QDialog):
 
         self.image = ZoomableImageWidget()
         self.image.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video = VideoPlayerWidget()
+        self.video.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video.hide()
         self.title = QLabel()
         self.zoom_hint = QLabel("滚轮缩放 · 拖动平移 · 双击复位")
         self.zoom_hint.setStyleSheet("color: #68717d;")
@@ -366,6 +560,7 @@ class PhotoViewerDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addLayout(controls)
         layout.addWidget(self.image, 1)
+        layout.addWidget(self.video, 1)
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, activated=self.show_previous)
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, activated=self.show_next)
         self.setFocus()
@@ -393,16 +588,28 @@ class PhotoViewerDialog(QDialog):
             self.restoreRequested.emit()
             event.accept()
             return
+        if event.key() == Qt.Key.Key_Space:
+            if self.current_record().is_video:
+                self.video.toggle_play()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+            return
         if event.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
-            self.image.zoom_by(1.25)
+            if not self.current_record().is_video:
+                self.image.zoom_by(1.25)
             event.accept()
             return
         if event.key() == Qt.Key.Key_Minus:
-            self.image.zoom_by(0.8)
+            if not self.current_record().is_video:
+                self.image.zoom_by(0.8)
             event.accept()
             return
         if event.key() == Qt.Key.Key_Home:
-            self.image.reset_view()
+            if self.current_record().is_video:
+                self.video.seek_ms(0)
+            else:
+                self.image.reset_view()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Left:
@@ -418,6 +625,14 @@ class PhotoViewerDialog(QDialog):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def done(self, result: int) -> None:
+        self.video.clear()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self.video.clear()
+        super().closeEvent(event)
 
     def current_record(self) -> PhotoRecord:
         return self.records[self.index]
@@ -442,6 +657,24 @@ class PhotoViewerDialog(QDialog):
         self._update_title()
         self.position.setText(f"{self.index + 1} / {len(self.records)}")
         self._histogram_request_id += 1
+        if record.is_video:
+            self._show_video(record)
+            return
+        self._show_photo(source)
+
+    def _show_video(self, record: PhotoRecord) -> None:
+        self.video.clear()
+        self.image.clear_histogram()
+        self.image.hide()
+        self.zoom_hint.setText("空格：播放/暂停")
+        self.video.show()
+        self.video.set_source(record.rendered_path or record.path)
+
+    def _show_photo(self, source: Path) -> None:
+        self.video.clear()
+        self.video.hide()
+        self.image.show()
+        self.zoom_hint.setText("滚轮缩放 · 拖动平移 · 双击复位")
         self.image.set_histogram_message("正在计算直方图…")
         self.image.set_message(
             "正在载入预览…",
@@ -476,8 +709,12 @@ class PhotoViewerDialog(QDialog):
             else "拍摄时间未知"
         )
         rating = f"{record.rating}★" if record.rating else "未评分"
+        parts = [record.path.name, captured, rating]
+        if record.is_video:
+            duration = _duration_text(record.duration_ms)
+            parts.append(f"时长 {duration}" if duration else "时长未知")
         issue = f"　待处理：{record.exposure_issue}" if record.exposure_issue else ""
-        self.title.setText(f"{record.path.name}　{captured}　{rating}{issue}")
+        self.title.setText("　".join(parts) + issue)
 
     def queue_preview(self, source: Path) -> None:
         if source in self._pending:
@@ -487,7 +724,7 @@ class PhotoViewerDialog(QDialog):
         def load() -> tuple[Path, Path | None, str | None]:
             try:
                 return source, create_preview(source, self.PREVIEW_EDGE), None
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - surface load failure
                 return source, None, str(error)
 
         worker = Worker(load)
@@ -574,6 +811,8 @@ class PhotoViewerDialog(QDialog):
             return
         for offset in (-1, 1):
             record = self.records[(self.index + offset) % len(self.records)]
+            if record.is_video:
+                continue
             source = record.rendered_path or record.path
             if source in self._pending:
                 continue

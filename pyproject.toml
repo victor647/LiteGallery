@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "litegallery"
-version = "0.1.0"
-description = "Windows-first local RAW photo catalog and Adobe workflow"
+version = "0.2.0"
+description = "Windows-first local photo and video catalog with highlight clip export"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
     "Pillow>=10.0",
     "psd-tools>=1.9",
     "Send2Trash>=1.8",
+    "imageio-ffmpeg>=0.6",
 ]
 
 [project.optional-dependencies]

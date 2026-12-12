@@ -30,6 +30,7 @@ try {
         --add-data "lightroom_plugin;lightroom_plugin" `
         --collect-all rawpy `
         --collect-all psd_tools `
+        --collect-all imageio_ffmpeg `
         main.py
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed."
