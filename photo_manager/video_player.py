@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl, Signal
@@ -17,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .video import HOVER_FRAME_BUCKET_MS, create_hover_frame, prune_hover_cache
+from .video import HOVER_FRAME_BUCKET_MS, hover_frame_at
 
 try:  # pragma: no cover - only missing on platforms without Qt Multimedia
     from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
@@ -50,24 +49,17 @@ def format_duration(value_ms: int | None, pad_minutes: bool = True) -> str:
 class SegmentSlider(QSlider):
     """Seek slider that paints highlight-segment ranges in yellow."""
 
-    hoverFrameReady = Signal(int, str, int)
-    hoverFrameFailed = Signal(int, int)
-
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
         self._ranges: list[tuple[int, int]] = []
         self._hover_source: Path | None = None
         self._hover_cache: dict[int, QPixmap] = {}
-        self._hover_pending: set[int] = set()
-        self._hover_generation = 0
-        self._hover_loads = 0
         self._hover_bucket: int | None = None
         self._hover_popup: QWidget | None = None
         self._hover_image: QLabel | None = None
         self._hover_time: QLabel | None = None
+        self._hover_enabled = False
         self.setMouseTracking(True)
-        self.hoverFrameReady.connect(self._hover_frame_loaded)
-        self.hoverFrameFailed.connect(self._hover_frame_failed)
         self.setMinimumHeight(20)
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -92,11 +84,17 @@ class SegmentSlider(QSlider):
         return list(self._ranges)
 
     # -- hover frame preview ----------------------------------------------
+    def set_hover_enabled(self, enabled: bool) -> None:
+        self._hover_enabled = bool(enabled)
+        if not self._hover_enabled:
+            self.hide_hover_preview()
+
+    def hover_enabled(self) -> bool:
+        return self._hover_enabled
+
     def set_hover_source(self, source: Path | None) -> None:
         self._hover_source = Path(source) if source is not None else None
-        self._hover_generation += 1
         self._hover_cache.clear()
-        self._hover_pending.clear()
         self.hide_hover_preview()
 
     def hover_pixmap_at(self, at_ms: int) -> QPixmap | None:
@@ -146,6 +144,8 @@ class SegmentSlider(QSlider):
         return f"{minutes}:{seconds:02d}"
 
     def _show_hover_at(self, milliseconds: int) -> None:
+        if not self._hover_enabled:
+            return
         if self._hover_source is None or self.maximum() <= 0:
             return
         self._ensure_hover_popup()
@@ -153,18 +153,30 @@ class SegmentSlider(QSlider):
         if popup is None:
             return
         bucket = max(0, int(milliseconds)) // HOVER_FRAME_BUCKET_MS
+        self._hover_bucket = bucket
         pixel = self._hover_cache.get(bucket)
-        if pixel is None and bucket not in self._hover_pending:
-            self._request_hover_frame(bucket)
+        if pixel is None:
+            path = hover_frame_at(
+                self._hover_source,
+                bucket * HOVER_FRAME_BUCKET_MS,
+            )
+            if path is not None:
+                candidate = QPixmap(str(path))
+                if not candidate.isNull():
+                    pixel = candidate
+                    self._hover_cache[bucket] = pixel
+                    while len(self._hover_cache) > 240:
+                        self._hover_cache.pop(next(iter(self._hover_cache)))
         if self._hover_image is not None:
             if pixel is not None:
                 self._hover_image.setText("")
                 self._hover_image.setPixmap(pixel)
             elif self._hover_image.pixmap().isNull():
-                self._hover_image.setText("载入预览…")
+                self._hover_image.setText("未生成悬浮预览")
         if self._hover_time is not None:
-            self._hover_time.setText(self._clock_text(bucket * HOVER_FRAME_BUCKET_MS))
-        self._hover_bucket = bucket
+            self._hover_time.setText(
+                self._clock_text(bucket * HOVER_FRAME_BUCKET_MS)
+            )
         track = self._track_rect()
         x = self._position_x(min(max(self.minimum(), milliseconds), self.maximum()), track)
         global_x = self.mapToGlobal(QPoint(x, self.height())).x()
@@ -181,57 +193,6 @@ class SegmentSlider(QSlider):
             popup_y = max(area.top(), popup_y)
         popup.move(popup_x, popup_y)
         popup.show()
-
-    def _request_hover_frame(self, bucket: int) -> None:
-        source = self._hover_source
-        if source is None:
-            return
-        at_ms = bucket * HOVER_FRAME_BUCKET_MS
-        self._hover_pending.add(bucket)
-        generation = self._hover_generation
-
-        def load() -> None:
-            try:
-                path = create_hover_frame(source, at_ms)
-            except Exception:  # noqa: BLE001 - hover preview is best effort
-                self.hoverFrameFailed.emit(bucket, generation)
-                return
-            self.hoverFrameReady.emit(bucket, str(path), generation)
-
-        threading.Thread(
-            target=load,
-            name="hover-frame",
-            daemon=True,
-        ).start()
-
-    def _hover_frame_failed(self, bucket: int, generation: int) -> None:
-        if generation != self._hover_generation:
-            return
-        self._hover_pending.discard(bucket)
-
-    def _hover_frame_loaded(
-        self,
-        bucket: int,
-        path: str,
-        generation: int,
-    ) -> None:
-        if generation != self._hover_generation:
-            return
-        self._hover_pending.discard(bucket)
-        pixel = QPixmap(path)
-        if pixel.isNull():
-            return
-        self._hover_cache[bucket] = pixel
-        while len(self._hover_cache) > 240:
-            self._hover_cache.pop(next(iter(self._hover_cache)))
-        self._hover_loads += 1
-        if self._hover_loads % 40 == 0:
-            prune_hover_cache()
-        if self._hover_bucket == bucket and self._hover_image is not None:
-            self._hover_image.setText("")
-            self._hover_image.setPixmap(pixel)
-            if self._hover_popup is not None:
-                self._hover_popup.adjustSize()
 
     def leaveEvent(self, event) -> None:
         self.hide_hover_preview()
@@ -365,6 +326,8 @@ class VideoPlayerWidget(QWidget):
         self._range_armed = False
         self._pending_start_ms = 0
         self._media_ready = False
+        self._loading = False
+        self._pending_play = False
         self._user_seeking = False
         self._error_text = ""
         self._frame_rate: float | None = None
@@ -552,6 +515,8 @@ class VideoPlayerWidget(QWidget):
         self._range_end = None
         self._range_armed = False
         self._media_ready = False
+        self._loading = True
+        self._pending_play = False
         self._seek_slider.setRange(0, 0)
         self._refresh_time_label()
         if self._player is None:
@@ -560,8 +525,8 @@ class VideoPlayerWidget(QWidget):
         if not source.is_file():
             self._show_error("无法播放该视频：文件不存在")
             return
-        self._status_label.setText("正在载入视频…")
-        self._show_page(self._video_widget or self._status_label)
+        self._status_label.setText("视频正在加载中…")
+        self._show_page(self._status_label)
         self._player.setSource(QUrl.fromLocalFile(str(source)))
         if autoplay:
             self.play()
@@ -591,6 +556,16 @@ class VideoPlayerWidget(QWidget):
     def play(self) -> None:
         if self._player is None or self._source is None:
             return
+        if self._error_text:
+            return
+        if not self._media_ready:
+            # Keep the request until the media finishes loading, and make the
+            # pending state visible instead of silently doing nothing.
+            self._pending_play = True
+            self._loading = True
+            self._status_label.setText("视频正在加载中…")
+            self._show_page(self._status_label)
+            return
         if (
             self._range_armed
             and self._range_end is not None
@@ -600,6 +575,7 @@ class VideoPlayerWidget(QWidget):
         self._player.play()
 
     def pause(self) -> None:
+        self._pending_play = False
         if self._player is not None:
             self._player.pause()
 
@@ -663,11 +639,18 @@ class VideoPlayerWidget(QWidget):
         return self._seek_slider
 
     def set_jump_controls_visible(self, visible: bool) -> None:
-        """Show the -10s / ±1 frame / +10s buttons (segment editor only)."""
+        """Show the jump buttons and speed selector (segment editor only)."""
         self._jump_controls_visible = bool(visible)
         for button in self._jump_buttons:
             button.setVisible(self._jump_controls_visible)
         self._speed_combo.setVisible(self._jump_controls_visible)
+
+    def set_hover_previews_enabled(self, enabled: bool) -> None:
+        """Hover thumbnails are only shown where they are wanted (the editor)."""
+        self._seek_slider.set_hover_enabled(enabled)
+
+    def hover_previews_enabled(self) -> bool:
+        return self._seek_slider.hover_enabled()
 
     @property
     def speed_combo(self) -> QComboBox:
@@ -768,6 +751,8 @@ class VideoPlayerWidget(QWidget):
     # -- internals --------------------------------------------------------
     def _release_media(self) -> None:
         self._source = None
+        self._loading = False
+        self._pending_play = False
         if hasattr(self, "_seek_slider"):
             self._seek_slider.set_hover_source(None)
         if self._player is not None:
@@ -789,6 +774,8 @@ class VideoPlayerWidget(QWidget):
 
     def _show_error(self, message: str) -> None:
         self._error_text = message
+        self._loading = False
+        self._pending_play = False
         self._status_label.setText(message)
         self._show_page(self._status_label)
         if self._player is not None:
@@ -871,10 +858,14 @@ class VideoPlayerWidget(QWidget):
             QMediaPlayer.MediaStatus.BufferedMedia,
         ):
             self._media_ready = True
+            self._loading = False
             self._apply_playback_rate()
             self._update_controls()
             if not self._error_text:
                 self._show_page(self._video_widget or self._status_label)
+            if self._pending_play:
+                self._pending_play = False
+                self._player.play()
             if self._pending_start_ms:
                 pending = self._pending_start_ms
                 self._pending_start_ms = 0

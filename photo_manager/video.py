@@ -138,6 +138,60 @@ def ffmpeg_available() -> bool:
     return find_ffmpeg() is not None
 
 
+VIDEO_ENCODER_PRIORITY = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf")
+ENCODER_LABELS = {
+    "h264_nvenc": "NVIDIA NVENC",
+    "h264_qsv": "Intel Quick Sync",
+    "h264_amf": "AMD AMF",
+    "h264_mf": "Windows Media Foundation",
+    "libx264": "CPU (libx264)",
+}
+_encoder_cache: dict[str, tuple[str, bool]] = {}
+_encoder_lock = threading.Lock()
+
+
+def select_video_encoder(ffmpeg: Path) -> tuple[str, bool]:
+    """Pick the best H.264 encoder and whether hardware decoding should be on."""
+    key = str(ffmpeg)
+    with _encoder_lock:
+        cached = _encoder_cache.get(key)
+    if cached is not None:
+        return cached
+    chosen: tuple[str, bool] = ("libx264", False)
+    for encoder in VIDEO_ENCODER_PRIORITY:
+        command = [
+            str(ffmpeg),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=1",
+            "-c:v",
+            encoder,
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "null",
+            "-",
+        ]
+        try:
+            result = _run_ffmpeg(command, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            chosen = (encoder, True)
+            break
+    with _encoder_lock:
+        _encoder_cache[key] = chosen
+    return chosen
+
+
+def encoder_label(name: str) -> str:
+    return ENCODER_LABELS.get(name, name)
+
+
 def format_clock(ms: int | None) -> str:
     """Short clock for cards and labels: 1:23 or 1:02:03."""
     if ms is None:
@@ -182,6 +236,51 @@ def format_timecode(ms: int | None) -> str:
     return f"{minutes:02d}:{seconds:02d}.{millis // 100}"
 
 
+def format_short_duration(ms: int | None) -> str:
+    """Compact duration like 34s, 1m34s, 1m34.5s or 1h02m03s."""
+    if ms is None:
+        return "--"
+    total_tenths = max(0, round(int(ms) / 100))
+    hours, remainder = divmod(total_tenths, 36_000)
+    minutes, remainder = divmod(remainder, 600)
+    seconds, tenths = divmod(remainder, 10)
+    if hours:
+        seconds_text = (
+            f"{seconds:02d}.{tenths}" if tenths else f"{seconds:02d}"
+        )
+        return f"{hours}h{minutes:02d}m{seconds_text}s"
+    seconds_text = f"{seconds}.{tenths}" if tenths else f"{seconds}"
+    if minutes:
+        return f"{minutes}m{seconds_text}s"
+    return f"{seconds_text}s"
+
+
+_SHORT_DURATION_RE = re.compile(
+    r"^\s*(?:(?P<hours>\d+)\s*h)?\s*"
+    r"(?:(?P<minutes>\d+)\s*m)?\s*"
+    r"(?P<seconds>\d+(?:\.\d+)?)\s*s?\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_short_duration(text: str) -> int:
+    """Parse 34s, 1m34s, 94.5, 1h02m03s or 1:02:03 into milliseconds."""
+    cleaned = str(text).strip().replace(",", ".").replace("：", ":")
+    if not cleaned:
+        raise ValueError("时间不能为空。")
+    match = _SHORT_DURATION_RE.match(cleaned)
+    if match is None:
+        return parse_timecode(cleaned)
+    total = (
+        int(match.group("hours") or 0) * 3600
+        + int(match.group("minutes") or 0) * 60
+        + float(match.group("seconds"))
+    )
+    if total < 0:
+        raise ValueError(f"无法识别的时间：{text}")
+    return round(total * 1000)
+
+
 def parse_timecode(text: str) -> int:
     """Parse 83, 1:23, 01:23.5, 1:02:03, 1:02:03.500 into milliseconds."""
     cleaned = str(text).strip().replace(",", ".").replace("：", ":")
@@ -221,6 +320,7 @@ class VideoInfo:
     bitrate_kbps: float | None = None
     video_bitrate_kbps: float | None = None
     audio_bitrate_kbps: float | None = None
+    creation_time: str | None = None
 
     @property
     def swapped(self) -> bool:
@@ -326,9 +426,13 @@ def parse_ffmpeg_info(output: str) -> VideoInfo:
             rotation = None
 
     captured_at = None
+    creation_time = None
     created = _CREATION_TIME_RE.search(output)
     if created:
-        text = created.group(1).replace("Z", "+00:00")
+        # Some muxers repeat the tag; keep only the first value.
+        creation_time = created.group(1).split(";")[0].strip() or None
+    if creation_time:
+        text = creation_time.replace("Z", "+00:00")
         try:
             parsed = datetime.fromisoformat(text)
         except ValueError:
@@ -351,6 +455,7 @@ def parse_ffmpeg_info(output: str) -> VideoInfo:
         bitrate_kbps=bitrate_kbps,
         video_bitrate_kbps=video_bitrate_kbps,
         audio_bitrate_kbps=audio_bitrate_kbps,
+        creation_time=creation_time,
     )
 
 
@@ -450,6 +555,9 @@ class ClipExportSettings:
     copy_streams: bool = False
     container: str = "mp4"
     video_bitrate_kbps: float | None = None
+    source_creation_time: str | None = None
+    software_encoder: bool = False
+    fps: float | None = None
 
     def validate(self) -> None:
         if self.quality not in QUALITY_BITRATE_RATIO:
@@ -463,6 +571,10 @@ class ClipExportSettings:
             raise ValueError("无损流复制不能同时改变分辨率。")
         if self.copy_streams and self.video_bitrate_kbps:
             raise ValueError("无损流复制不能同时指定目标码率。")
+        if self.fps is not None and self.fps <= 0:
+            raise ValueError("目标帧率必须大于 0。")
+        if self.copy_streams and self.fps is not None:
+            raise ValueError("无损流复制不能同时改变帧率。")
 
     @property
     def crf(self) -> int:
@@ -490,13 +602,28 @@ class ClipExportSettings:
             )
         quality = str(options.get("quality", "original"))
         source_size_bytes = options.pop("source_size_bytes", None)
-        options["video_bitrate_kbps"] = target_video_bitrate_kbps(
+        bitrate = target_video_bitrate_kbps(
             info,
             quality,
             width,
             height,
             source_size_bytes,
         )
+        fps = options.get("fps")
+        if (
+            bitrate
+            and fps
+            and info.fps
+            and float(fps) < float(info.fps)
+        ):
+            # Fewer frames per second need proportionally fewer bits to keep a
+            # similar visual quality, so the estimated/actual size drops too.
+            bitrate = max(
+                MIN_VIDEO_BITRATE_KBPS,
+                round(float(bitrate) * float(fps) / float(info.fps)),
+            )
+        options["video_bitrate_kbps"] = bitrate
+        options.setdefault("source_creation_time", info.creation_time)
         return cls(max_width=width, max_height=height, **options)
 
 
@@ -570,6 +697,15 @@ def build_clip_command(
     duration_ms = int(end_ms) - int(start_ms)
     if start_ms < 0 or duration_ms < MIN_CLIP_MS:
         raise ValueError("片段太短或起点无效。")
+    if settings.copy_streams:
+        encoder, hardware_decode = "libx264", False
+    elif settings.video_bitrate_kbps is None:
+        # Hardware encoders need an explicit target bitrate for predictable size.
+        encoder, hardware_decode = "libx264", False
+    elif settings.software_encoder:
+        encoder, hardware_decode = "libx264", False
+    else:
+        encoder, hardware_decode = select_video_encoder(ffmpeg)
     cmd = [
         str(ffmpeg),
         "-hide_banner",
@@ -581,18 +717,35 @@ def build_clip_command(
         "pipe:1",
         "-ss",
         _seconds(start_ms),
+    ]
+    if hardware_decode:
+        cmd += ["-hwaccel", "d3d11va"]
+    cmd += [
         "-i",
         str(source),
         "-t",
         _seconds(duration_ms),
         "-map",
         "0:v:0",
+        "-map_metadata",
+        "0",
+        "-map_chapters",
+        "0",
     ]
     if settings.copy_streams:
         cmd += ["-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero"]
     else:
         cmd += ["-vf", _fit_filter(settings.max_width, settings.max_height)]
-        cmd += ["-c:v", "libx264", "-preset", "medium"]
+        if encoder == "h264_nvenc":
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p4"]
+        elif encoder == "h264_qsv":
+            cmd += ["-c:v", "h264_qsv", "-preset", "medium"]
+        elif encoder == "h264_amf":
+            cmd += ["-c:v", "h264_amf", "-quality", "balanced"]
+        elif encoder == "libx264":
+            cmd += ["-c:v", "libx264", "-preset", "medium"]
+        else:
+            cmd += ["-c:v", encoder]
         if settings.video_bitrate_kbps:
             target = max(MIN_VIDEO_BITRATE_KBPS, float(settings.video_bitrate_kbps))
             cmd += [
@@ -606,6 +759,8 @@ def build_clip_command(
         else:
             cmd += ["-crf", str(settings.crf)]
         cmd += ["-pix_fmt", "yuv420p"]
+        if settings.fps is not None:
+            cmd += ["-r", f"{settings.fps:g}"]
         if settings.include_audio:
             cmd += [
                 "-map",
@@ -620,7 +775,7 @@ def build_clip_command(
         else:
             cmd += ["-an"]
     if settings.container in {"mp4", "mov"}:
-        cmd += ["-movflags", "+faststart"]
+        cmd += ["-movflags", "+faststart+use_metadata_tags"]
     cmd.append(str(destination))
     return cmd
 
@@ -677,65 +832,85 @@ def export_clip(
     if destination.exists():
         raise FileExistsError(f"目标文件已存在，不会覆盖：{destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(
-        f".{destination.stem}.{uuid.uuid4().hex}.tmp{destination.suffix}"
-    )
     duration_ms = int(end_ms) - int(start_ms)
-    command = build_clip_command(
-        executable,
-        source,
-        temporary,
-        start_ms,
-        end_ms,
-        settings,
-        overwrite=True,
-    )
-    process: subprocess.Popen[str] | None = None
-    try:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+
+    def render(active_settings: ClipExportSettings) -> Path:
+        temporary = destination.with_name(
+            f".{destination.stem}.{uuid.uuid4().hex}.tmp{destination.suffix}"
         )
-        assert process.stdout is not None
-        for line in process.stdout:
-            if token is not None and token.is_cancelled:
-                raise OperationCancelled()
-            match = _PROGRESS_RE.match(line.strip())
-            if match is None or progress is None:
-                continue
-            try:
-                microseconds = int(line.strip().split("=", 1)[1])
-            except (ValueError, IndexError):
-                continue
-            progress(min(1.0, microseconds / max(1, duration_ms) / 1000))
-        stderr = ""
-        if process.stderr is not None:
-            stderr = process.stderr.read() or ""
-        return_code = process.wait(timeout=120)
-        if token is not None:
-            token.check()
-        if return_code != 0:
-            detail = stderr.strip().splitlines()
-            raise VideoError(
-                f"ffmpeg 导出失败：{detail[-1] if detail else f'退出码 {return_code}'}"
+        command = build_clip_command(
+            executable,
+            source,
+            temporary,
+            start_ms,
+            end_ms,
+            active_settings,
+            overwrite=True,
+        )
+        process: subprocess.Popen[str] | None = None
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-        if progress is not None:
-            progress(1.0)
-        verify_clip(temporary, duration_ms, settings)
-        os.replace(temporary, destination)
-        return destination
-    except Exception:
-        temporary.unlink(missing_ok=True)
+            assert process.stdout is not None
+            for line in process.stdout:
+                if token is not None and token.is_cancelled:
+                    raise OperationCancelled()
+                match = _PROGRESS_RE.match(line.strip())
+                if match is None or progress is None:
+                    continue
+                try:
+                    microseconds = int(line.strip().split("=", 1)[1])
+                except (ValueError, IndexError):
+                    continue
+                progress(
+                    min(1.0, microseconds / max(1, duration_ms) / 1000)
+                )
+            stderr = process.stderr.read() if process.stderr is not None else ""
+            return_code = process.wait(timeout=1800)
+            if token is not None:
+                token.check()
+            if return_code != 0:
+                detail = stderr.strip().splitlines()
+                raise VideoError(
+                    "ffmpeg 导出失败："
+                    f"{detail[-1] if detail else f'退出码 {return_code}'}"
+                )
+            if progress is not None:
+                progress(1.0)
+            verify_clip(temporary, duration_ms, active_settings)
+            os.replace(temporary, destination)
+            return destination
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+    try:
+        return render(settings)
+    except OperationCancelled:
         raise
-    finally:
-        if process is not None and process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
+    except VideoError:
+        if (
+            settings.software_encoder
+            or settings.copy_streams
+            or settings.video_bitrate_kbps is None
+        ):
+            raise
+        encoder, _hardware = select_video_encoder(executable)
+        if encoder == "libx264":
+            raise
+        # Hardware encoding failed (driver/format): retry once on the CPU.
+        return render(replace(settings, software_encoder=True))
 
 
 def poster_cache_path(source: Path, max_edge: int = 320) -> Path:
@@ -795,17 +970,23 @@ def create_video_thumbnail(
     return target
 
 
-HOVER_FRAME_BUCKET_MS = 500
+# One hover frame per second, 240 pixels wide (height follows the aspect ratio).
+HOVER_FRAME_BUCKET_MS = 1000
+HOVER_FRAME_WIDTH = 240
 HOVER_CACHE_LIMIT = 500
 
 
-def hover_frame_path(source: Path, at_ms: int, max_edge: int = 200) -> Path:
+def hover_frame_path(
+    source: Path,
+    at_ms: int,
+    width: int = HOVER_FRAME_WIDTH,
+) -> Path:
     source = Path(source).resolve()
     stat = source.stat()
     bucket = max(0, int(at_ms)) // HOVER_FRAME_BUCKET_MS
     identity = (
         f"hover:{source}:{stat.st_size}:{stat.st_mtime_ns}:"
-        f"{bucket}:{max_edge}"
+        f"{bucket}:{width}"
     )
     key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return thumbnail_dir() / f"hover_{key}.jpg"
@@ -814,11 +995,11 @@ def hover_frame_path(source: Path, at_ms: int, max_edge: int = 200) -> Path:
 def create_hover_frame(
     source: Path,
     at_ms: int,
-    max_edge: int = 200,
+    width: int = HOVER_FRAME_WIDTH,
 ) -> Path:
     """Extract a small frame for the seek-bar hover preview (cached)."""
     source = Path(source).resolve()
-    target = hover_frame_path(source, at_ms, max_edge)
+    target = hover_frame_path(source, at_ms, width)
     if target.is_file() and target.stat().st_size:
         return target
     executable = require_ffmpeg()
@@ -834,8 +1015,10 @@ def create_hover_frame(
         str(source),
         "-frames:v",
         "1",
+        "-threads",
+        "1",
         "-vf",
-        _fit_filter(max_edge, max_edge),
+        f"scale=w=min(iw\\,{max(2, int(width))}):h=-2",
         "-q:v",
         "5",
         str(target),
@@ -868,6 +1051,278 @@ def prune_hover_cache(limit: int = HOVER_CACHE_LIMIT) -> None:
             old.unlink(missing_ok=True)
         except OSError:
             continue
+
+
+HOVER_STRIP_LIMIT = 30
+
+
+def hover_strip_dir(source: Path, width: int = HOVER_FRAME_WIDTH) -> Path:
+    source = Path(source).resolve()
+    stat = source.stat()
+    identity = (
+        f"strip:{source}:{stat.st_size}:{stat.st_mtime_ns}:{width}"
+    )
+    key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return thumbnail_dir() / f"strip_{key}"
+
+
+def strip_frames(source: Path, width: int = HOVER_FRAME_WIDTH) -> list[Path]:
+    try:
+        directory = hover_strip_dir(source, width)
+    except OSError:
+        return []
+    if not directory.is_dir():
+        return []
+    return sorted(directory.glob("*.jpg"))
+
+
+def hover_frame_at(
+    source: Path,
+    at_ms: int,
+    width: int = HOVER_FRAME_WIDTH,
+) -> Path | None:
+    """Return the pre-generated frame for this position, if one exists."""
+    frames = strip_frames(source, width)
+    if frames:
+        second = max(0, int(at_ms)) // HOVER_FRAME_BUCKET_MS
+        return frames[min(second, len(frames) - 1)]
+    legacy = hover_frame_path(source, at_ms, width)
+    return legacy if legacy.is_file() else None
+
+
+def _run_ffmpeg_with_progress(
+    command: list[str],
+    duration_ms: int,
+    progress: Callable[[float], None] | None,
+    token: CancellationToken | None,
+) -> tuple[int, str]:
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        assert process.stdout is not None
+        for line in process.stdout:
+            if token is not None and token.is_cancelled:
+                process.kill()
+                process.wait(timeout=10)
+                raise OperationCancelled()
+            if progress is None or not line.startswith("out_time"):
+                continue
+            parts = line.strip().split("=", 1)
+            try:
+                microseconds = int(parts[1])
+            except (IndexError, ValueError):
+                continue
+            progress(
+                min(1.0, microseconds / max(1, duration_ms) / 1000)
+            )
+        stderr = process.stderr.read() if process.stderr is not None else ""
+        code = process.wait(timeout=900)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+    if code == 0 and progress is not None:
+        progress(1.0)
+    return code, stderr.strip()
+
+
+def generate_hover_frames(
+    source: Path,
+    width: int = HOVER_FRAME_WIDTH,
+    progress: Callable[[float], None] | None = None,
+    token: CancellationToken | None = None,
+) -> list[Path]:
+    """Pre-generate one 240px-wide hover frame per second of the video."""
+    source = Path(source).resolve()
+    if not source.is_file():
+        raise VideoError(f"源视频不存在：{source}")
+    directory = hover_strip_dir(source, width)
+    marker = directory / ".done"
+    if marker.is_file():
+        frames = sorted(directory.glob("*.jpg"))
+        if frames:
+            return frames
+    directory.mkdir(parents=True, exist_ok=True)
+    require_ffmpeg()
+    try:
+        duration_ms = probe_video(source).duration_ms or 0
+    except VideoError:
+        duration_ms = 0
+    frames = _keyframe_strip(
+        source,
+        directory,
+        width,
+        duration_ms,
+        progress,
+        token,
+    )
+    if not frames:
+        frames = _seek_strip(
+            source,
+            directory,
+            width,
+            duration_ms,
+            progress,
+            token,
+        )
+    if frames:
+        marker.write_text("ok", encoding="utf-8")
+        prune_hover_strips()
+        return frames
+    raise VideoError("无法生成悬浮预览：ffmpeg 执行失败")
+
+
+def _keyframe_strip(
+    source: Path,
+    directory: Path,
+    width: int,
+    duration_ms: int,
+    progress: Callable[[float], None] | None,
+    token: CancellationToken | None,
+) -> list[Path]:
+    """Fast path: decode only keyframes (works when the GOP is about 1s)."""
+    executable = require_ffmpeg()
+    expected = max(2, (duration_ms // 1000) // 2)
+    for extra in (["-hwaccel", "d3d11va"], []):
+        if token is not None:
+            token.check()
+        for stale in directory.glob("*.jpg"):
+            stale.unlink(missing_ok=True)
+        command = [
+            str(executable),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostats",
+            "-progress",
+            "pipe:1",
+            *extra,
+            "-skip_frame",
+            "nokey",
+            "-i",
+            str(source),
+            "-vf",
+            f"fps=1,scale=w={max(2, int(width))}:h=-2",
+            "-pix_fmt",
+            "yuvj420p",
+            "-q:v",
+            "5",
+            str(directory / "%05d.jpg"),
+        ]
+        return_code, error_text = _run_ffmpeg_with_progress(
+            command,
+            duration_ms,
+            progress,
+            token,
+        )
+        frames = sorted(directory.glob("*.jpg"))
+        if return_code == 0 and len(frames) >= expected:
+            return frames
+        if error_text:
+            continue
+    return []
+
+
+def _seek_strip(
+    source: Path,
+    directory: Path,
+    width: int,
+    duration_ms: int,
+    progress: Callable[[float], None] | None,
+    token: CancellationToken | None,
+) -> list[Path]:
+    """Slow fallback: seek to every second and grab one frame."""
+    executable = require_ffmpeg()
+    for stale in directory.glob("*.jpg"):
+        stale.unlink(missing_ok=True)
+    total = max(1, (duration_ms + 999) // 1000)
+    use_hardware = True
+    frames: list[Path] = []
+    scale = f"scale=w={max(2, int(width))}:h=-2"
+    for index in range(total):
+        if token is not None:
+            token.check()
+        target = directory / f"{index + 1:05d}.jpg"
+        common = [
+            str(executable),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+        ]
+        command = [
+            *common,
+            *( ["-hwaccel", "d3d11va"] if use_hardware else [] ),
+            "-ss",
+            _seconds(index * 1000),
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-vf",
+            scale,
+            "-pix_fmt",
+            "yuvj420p",
+            "-q:v",
+            "5",
+            str(target),
+        ]
+        result = _run_ffmpeg(command, timeout=180)
+        if result.returncode != 0 or not target.is_file():
+            target.unlink(missing_ok=True)
+            if use_hardware:
+                use_hardware = False
+                result = _run_ffmpeg(
+                    [
+                        *common,
+                        "-ss",
+                        _seconds(index * 1000),
+                        "-i",
+                        str(source),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        scale,
+                        "-pix_fmt",
+                        "yuvj420p",
+                        "-q:v",
+                        "5",
+                        str(target),
+                    ],
+                    timeout=180,
+                )
+                if result.returncode != 0 or not target.is_file():
+                    target.unlink(missing_ok=True)
+                    continue
+            else:
+                continue
+        frames.append(target)
+        if progress is not None:
+            progress((index + 1) / total)
+    if frames and progress is not None:
+        progress(1.0)
+    return frames
+
+
+def prune_hover_strips(limit: int = HOVER_STRIP_LIMIT) -> None:
+    try:
+        directories = sorted(
+            (path for path in thumbnail_dir().glob("strip_*") if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    for old in directories[limit:]:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def extract_frame(source: Path, destination: Path, at_ms: int = 0, max_edge: int = 4096) -> Path:

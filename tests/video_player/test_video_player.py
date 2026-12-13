@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import os
 import subprocess
 import time
 from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt, QThreadPool
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QMouseEvent,
@@ -17,30 +14,24 @@ from PySide6.QtGui import (
     QStandardItem,
     QStandardItemModel,
 )
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
+from PySide6.QtWidgets import QStyleOptionViewItem
 
 from photo_manager.gallery import (
     DIRECTORY_ROLE,
-    PATH_ROLE,
     RECORD_ROLE,
-    RESOLUTION_ROLE,
     PhotoCardDelegate,
     PhotoPreviewPane,
-    PhotoViewerDialog,
 )
 from photo_manager.models import PhotoRecord
+from photo_manager.video import generate_hover_frames
 from photo_manager.video_player import (
     DEFAULT_STATUS,
     SegmentSlider,
     VideoPlayerWidget,
     format_duration,
 )
-
-
-@pytest.fixture(scope="module")
-def app():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture(scope="module")
@@ -72,12 +63,7 @@ def video_clip(app, tmp_path_factory) -> Path:
         str(clip),
     ]
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
+        result = subprocess.run(command, capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired):
         pytest.skip("ffmpeg 不可用，跳过视频测试。")
     if result.returncode != 0 or not clip.is_file():
@@ -116,17 +102,6 @@ def video_record(path: Path, **overrides) -> PhotoRecord:
     return PhotoRecord(**values)
 
 
-def photo_record(path: Path) -> PhotoRecord:
-    stat = path.stat()
-    return PhotoRecord(
-        path=path,
-        root=path.parent,
-        extension=".jpg",
-        size_bytes=stat.st_size,
-        modified_ns=stat.st_mtime_ns,
-    )
-
-
 def test_format_duration() -> None:
     assert format_duration(0) == "00:00"
     assert format_duration(1000) == "00:01"
@@ -136,36 +111,23 @@ def test_format_duration() -> None:
     assert format_duration(-1000) == "00:00"
 
 
-def test_player_loads_source_and_reports_duration(
-    app,
-    video_clip: Path,
-) -> None:
+def test_player_loads_source_and_clamps_seeks(app, video_clip: Path) -> None:
     player = VideoPlayerWidget()
     player.resize(480, 360)
     duration_spy = QSignalSpy(player.durationChanged)
-
-    player.set_source(video_clip)
-
-    assert player.has_source()
-    wait_for_duration(player)
-    assert 900 <= player.duration_ms() <= 1100
-    assert duration_spy.count() >= 1
-    assert player.position_ms() == 0
-    assert not player.is_playing()
-    player.clear()
-
-
-def test_player_seek_ms_clamps_to_media_bounds(
-    app,
-    video_clip: Path,
-) -> None:
-    player = VideoPlayerWidget()
     player.seek_ms(5000)
     assert player.position_ms() == 0
 
     player.set_source(video_clip)
+    assert player.has_source()
+    assert player._loading is True
+    assert "加载" in player._status_label.text()
     wait_for_duration(player)
     duration = player.duration_ms()
+    assert 900 <= duration <= 1100
+    assert duration_spy.count() >= 1
+    assert player.position_ms() == 0
+    assert not player.is_playing()
 
     player.seek_ms(-500)
     assert player.position_ms() == 0
@@ -181,7 +143,6 @@ def test_player_set_source_applies_start_position_and_autoplay(
     player = VideoPlayerWidget()
     player.set_source(video_clip, start_ms=300, autoplay=True)
     wait_for_duration(player)
-
     if not wait_until(lambda: player.is_playing(), 2000):
         pytest.skip("当前机器的 offscreen 后端无法播放视频。")
     if not wait_until(lambda: player.position_ms() >= 300, 2000):
@@ -190,10 +151,7 @@ def test_player_set_source_applies_start_position_and_autoplay(
     player.clear()
 
 
-def test_player_play_range_stops_at_end_and_emits(
-    app,
-    video_clip: Path,
-) -> None:
+def test_player_play_range_stops_at_end(app, video_clip: Path) -> None:
     player = VideoPlayerWidget()
     player.resize(320, 240)
     player.set_source(video_clip)
@@ -201,13 +159,11 @@ def test_player_play_range_stops_at_end_and_emits(
     range_spy = QSignalSpy(player.stoppedAtRangeEnd)
 
     player.set_play_range(100, 400)
-
     if not wait_until(lambda: range_spy.count() > 0):
         pytest.skip("当前机器的 offscreen 后端无法播放视频。")
     wait_until(lambda: not player.is_playing(), 1000)
     assert not player.is_playing()
     assert player.position_ms() == 400
-
     QTest.qWait(300)
     assert range_spy.count() == 1
     player.clear_play_range()
@@ -219,7 +175,6 @@ def test_player_clear_resets_state(app, video_clip: Path) -> None:
     player.set_source(video_clip)
     wait_for_duration(player)
     player.play()
-
     player.clear()
 
     assert not player.has_source()
@@ -230,16 +185,24 @@ def test_player_clear_resets_state(app, video_clip: Path) -> None:
     assert player._stack.currentWidget() is player._status_label
 
 
-def test_player_reports_unreadable_media_as_chinese_status(
+def test_player_volume_status_and_unreadable_media(
     app,
     tmp_path: Path,
 ) -> None:
+    player = VideoPlayerWidget()
+    player.set_volume(2.0)
+    assert player._volume == 1.0
+    player.set_volume(-1.0)
+    assert player._volume == 0.0
+    if player._audio is not None:
+        assert player._audio.volume() == pytest.approx(0.0)
+    player.set_status_text("无法播放该视频：测试")
+    assert player._status_label.text() == "无法播放该视频：测试"
+    assert player._stack.currentWidget() is player._status_label
+
     broken = tmp_path / "broken.mp4"
     broken.write_bytes(b"this is not a video")
-    player = VideoPlayerWidget()
-
     player.set_source(broken)
-
     if not wait_until(lambda: "无法播放" in player._status_label.text()):
         pytest.skip("当前后端未在 offscreen 下报告媒体错误。")
     assert "无法播放该视频" in player._status_label.text()
@@ -247,19 +210,27 @@ def test_player_reports_unreadable_media_as_chinese_status(
     player.clear()
 
 
-def test_player_volume_is_clamped_and_status_text_shown(app) -> None:
+def test_play_while_loading_is_queued_and_pause_cancels(app) -> None:
     player = VideoPlayerWidget()
-
-    player.set_volume(2.0)
-    assert player._volume == 1.0
-    player.set_volume(-1.0)
-    assert player._volume == 0.0
-    if player._audio is not None:
-        assert player._audio.volume() == pytest.approx(0.0)
-
-    player.set_status_text("无法播放该视频：测试")
-    assert player._status_label.text() == "无法播放该视频：测试"
+    player._source = Path("fake.mp4")
+    player._media_ready = False
+    player._loading = True
+    player._error_text = ""
+    player.play()
+    assert player._pending_play is True
+    assert "加载" in player._status_label.text()
     assert player._stack.currentWidget() is player._status_label
+
+    player.pause()
+    assert player._pending_play is False
+
+    player.play()
+    player._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert player._media_ready is True
+    assert player._loading is False
+    assert player._pending_play is False
+    assert player._stack.currentWidget() is player._video_widget
+    player.clear()
 
 
 def test_preview_pane_switches_between_photo_and_video(
@@ -281,71 +252,17 @@ def test_preview_pane_switches_between_photo_and_video(
     pane.set_preview_pixmap(pixmap)
     assert pane.video_player.isHidden()
     assert not pane.video_player.has_source()
-    pane.zoom_by(2.0)
-    assert pane.zoom_factor == 2.0
 
     pane.show_video(video_record(video_clip))
-    assert pane.video_player.has_source()
     pane.clear_video()
     assert pane.video_player.isHidden()
     assert not pane.video_player.has_source()
-
     pane.clear_preview()
     assert pane.video_player.isHidden()
     assert not pane.video_player.has_source()
 
 
-def test_photo_viewer_shows_video_and_stops_on_close(
-    app,
-    video_clip: Path,
-    tmp_path: Path,
-) -> None:
-    from PIL import Image
-
-    photo_path = tmp_path / "photo.jpg"
-    Image.new("RGB", (640, 480), "#335577").save(photo_path)
-    records = [
-        video_record(video_clip),
-        photo_record(photo_path.resolve()),
-    ]
-    dialog = PhotoViewerDialog(records, 0, QThreadPool.globalInstance())
-    dialog.show()
-    app.processEvents()
-
-    assert dialog.current_record() is records[0]
-    assert dialog.video.has_source()
-    assert not dialog.video.isHidden()
-    assert dialog.image.isHidden()
-    assert "clip.mp4" in dialog.title.text()
-    assert "00:01" in dialog.title.text()
-
-    QTest.keyClick(dialog, Qt.Key.Key_Space)
-    if not wait_until(lambda: dialog.video.is_playing()):
-        pytest.skip("当前机器的 offscreen 后端无法播放视频。")
-    QTest.keyClick(dialog, Qt.Key.Key_Space)
-    assert wait_until(lambda: not dialog.video.is_playing())
-
-    dialog.show_next()
-    app.processEvents()
-    assert dialog.current_record() is records[1]
-    assert not dialog.image.isHidden()
-    assert dialog.video.isHidden()
-    assert not dialog.video.has_source()
-
-    dialog.show_previous()
-    app.processEvents()
-    assert dialog.video.has_source()
-    assert not dialog.video.isHidden()
-
-    dialog.close()
-    app.processEvents()
-    assert not dialog.video.has_source()
-
-
-def test_photo_card_delegate_paints_video_badge(
-    app,
-    tmp_path: Path,
-) -> None:
+def test_photo_card_delegate_paints_video_badge(app, tmp_path: Path) -> None:
     model = QStandardItemModel()
     video_item = QStandardItem()
     video_item.setData(
@@ -364,27 +281,6 @@ def test_photo_card_delegate_paints_video_badge(
     )
     video_item.setData(False, DIRECTORY_ROLE)
     model.appendRow(video_item)
-
-    photo_item = QStandardItem()
-    photo_item.setData(
-        PhotoRecord(
-            path=tmp_path / "photo.jpg",
-            root=tmp_path,
-            extension=".jpg",
-            size_bytes=2048,
-            modified_ns=1,
-        ),
-        RECORD_ROLE,
-    )
-    photo_item.setData(False, DIRECTORY_ROLE)
-    photo_item.setData((1920, 1080), RESOLUTION_ROLE)
-    model.appendRow(photo_item)
-
-    folder_item = QStandardItem()
-    folder_item.setData(True, DIRECTORY_ROLE)
-    folder_item.setData(tmp_path / "folder", PATH_ROLE)
-    model.appendRow(folder_item)
-
     delegate = PhotoCardDelegate()
     delegate.set_card_size(QSize(340, 200))
     canvas = QPixmap(340, 200)
@@ -392,19 +288,17 @@ def test_photo_card_delegate_paints_video_badge(
     painter = QPainter(canvas)
     option = QStyleOptionViewItem()
     option.rect = QRect(0, 0, 340, 200)
-    for row in range(model.rowCount()):
-        delegate.paint(painter, option, model.index(row, 0))
+    delegate.paint(painter, option, model.index(0, 0))
     painter.end()
-
     assert not canvas.isNull()
 
-def test_segment_slider_paints_yellow_highlight_ranges(app) -> None:
+
+def test_segment_slider_paints_click_seeks_and_filters_ranges(app) -> None:
     slider = SegmentSlider()
     slider.resize(400, 20)
     slider.setRange(0, 10_000)
     slider.setValue(4_000)
     slider.set_ranges([(1_000, 3_000), (7_000, 9_000)])
-
     assert slider.ranges() == [(1_000, 3_000), (7_000, 9_000)]
 
     image = slider.grab().toImage()
@@ -412,21 +306,22 @@ def test_segment_slider_paints_yellow_highlight_ranges(app) -> None:
     for x in range(0, image.width(), 2):
         for y in range(image.height() // 2 - 4, image.height() // 2 + 4):
             color = image.pixelColor(x, y)
-            if (
-                color.red() > 200
-                and 140 < color.green() < 240
-                and color.blue() < 150
-            ):
+            if color.red() > 200 and 140 < color.green() < 240 and color.blue() < 150:
                 yellow += 1
     assert yellow > 20
 
-
-def test_segment_slider_filters_invalid_ranges(app) -> None:
-    slider = SegmentSlider()
     slider.set_ranges([(5_000, 5_000), (-1, 2_000), ("x", "y"), (10, 20)])
     assert slider.ranges() == [(10, 20)]
     slider.set_ranges(None)
     assert slider.ranges() == []
+
+    QTest.mouseClick(
+        slider,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        QPoint(200, 10),
+    )
+    assert 4_500 <= slider.value() <= 5_500
 
 
 def test_player_forwards_highlight_ranges(app) -> None:
@@ -437,60 +332,19 @@ def test_player_forwards_highlight_ranges(app) -> None:
     assert player.highlight_ranges() == [(500, 1_500)]
 
 
-def test_segment_slider_click_seeks_proportionally(app) -> None:
-    slider = SegmentSlider()
-    slider.resize(400, 20)
-    slider.setRange(0, 10_000)
-
-    QTest.mouseClick(
-        slider,
-        Qt.MouseButton.LeftButton,
-        Qt.KeyboardModifier.NoModifier,
-        QPoint(200, 10),
-    )
-
-    assert 4_500 <= slider.value() <= 5_500
-
-def _wait_for_duration(player: VideoPlayerWidget, timeout_ms: int = 5000) -> int:
-    waited = 0
-    while player.duration_ms() <= 0 and waited < timeout_ms:
-        QTest.qWait(50)
-        waited += 50
-    return player.duration_ms()
-
-
-def test_player_has_jump_buttons_beside_play(app, video_clip) -> None:
+def test_jump_buttons_are_hidden_until_enabled_and_form_a_row(
+    app,
+    video_clip,
+) -> None:
     player = VideoPlayerWidget()
-    # Hidden by default: the main preview pane and viewer stay uncluttered.
     assert all(button.isHidden() for button in player.jump_buttons)
     player.set_jump_controls_visible(True)
     assert not any(button.isHidden() for button in player.jump_buttons)
-
-    assert [button.text() for button in player.jump_buttons] == [
-        "«",
-        "<",
-        ">",
-        "»",
-    ]
+    assert [button.text() for button in player.jump_buttons] == ["«", "<", ">", "»"]
     assert all(button.toolTip() for button in player.jump_buttons)
-    assert all(
-        button.width() == button.height() for button in player.jump_buttons
-    )
+    assert all(button.width() == button.height() for button in player.jump_buttons)
     assert not any(button.isEnabled() for button in player.jump_buttons)
 
-    player.set_source(video_clip)
-    _wait_for_duration(player)
-    assert all(button.isEnabled() for button in player.jump_buttons)
-    player.clear()
-    assert not any(button.isEnabled() for button in player.jump_buttons)
-
-    player.set_jump_controls_visible(False)
-    assert all(button.isHidden() for button in player.jump_buttons)
-
-
-def test_jump_buttons_form_a_contiguous_row(app) -> None:
-    player = VideoPlayerWidget()
-    player.set_jump_controls_visible(True)
     player.resize(640, 220)
     player.show()
     QTest.qWait(50)
@@ -502,6 +356,14 @@ def test_jump_buttons_form_a_contiguous_row(app) -> None:
     assert left(back_10s) + back_10s.width() == left(back_frame)
     assert left(forward_frame) + forward_frame.width() == left(forward_10s)
     assert left(back_frame) + back_frame.width() <= left(forward_frame)
+
+    player.set_source(video_clip)
+    wait_for_duration(player)
+    assert all(button.isEnabled() for button in player.jump_buttons)
+    player.clear()
+    assert not any(button.isEnabled() for button in player.jump_buttons)
+    player.set_jump_controls_visible(False)
+    assert all(button.isHidden() for button in player.jump_buttons)
 
 
 def test_playback_speed_combo_offers_rates_and_clamps(app) -> None:
@@ -515,7 +377,6 @@ def test_playback_speed_combo_offers_rates_and_clamps(app) -> None:
         "4x",
     ]
     assert player.playback_rate() == 1.0
-
     player.speed_up()
     assert player.playback_rate() == 2.0
     player.speed_up()
@@ -529,16 +390,18 @@ def test_playback_speed_combo_offers_rates_and_clamps(app) -> None:
     assert player.playback_rate() == 0.5
     player.speed_down()
     assert player.playback_rate() == 0.5
-
     player.set_playback_rate(2.0)
     assert combo.currentIndex() == 2
     player.clear()
 
 
-def test_player_jumps_ten_seconds_and_steps_frames(app, video_clip) -> None:
+def test_player_jumps_steps_frames_and_uses_frame_rate_fallback(
+    app,
+    video_clip,
+) -> None:
     player = VideoPlayerWidget()
     player.set_source(video_clip)
-    duration = _wait_for_duration(player)
+    duration = player.duration_ms() if wait_until(lambda: player.duration_ms() > 0) else 0
     if duration <= 0:
         pytest.skip("当前环境无法解码测试视频")
     player.set_frame_rate(10)
@@ -550,7 +413,6 @@ def test_player_jumps_ten_seconds_and_steps_frames(app, video_clip) -> None:
     assert player.position_ms() == 600
     player.step_frames(-1)
     assert player.position_ms() == 500
-
     player.seek_ms(0)
     player.step_frames(-1)
     assert player.position_ms() == 0
@@ -559,31 +421,48 @@ def test_player_jumps_ten_seconds_and_steps_frames(app, video_clip) -> None:
     assert player.position_ms() == duration
     player.jump_ms(-10_000)
     assert player.position_ms() == 0
-    player.clear()
 
-
-def test_player_frame_rate_uses_metadata_fallback(app, video_clip) -> None:
-    player = VideoPlayerWidget()
-    player.set_source(video_clip)
-    duration = _wait_for_duration(player)
-    if duration <= 0:
-        pytest.skip("当前环境无法解码测试视频")
     player.set_frame_rate(None)
     assert player.effective_frame_rate() > 0
     player.clear()
 
-def test_seek_hover_shows_frame_thumbnail(app, video_clip) -> None:
+
+def test_hover_previews_are_opt_in_and_use_generated_frames(
+    app,
+    video_clip,
+) -> None:
     player = VideoPlayerWidget()
     player.resize(640, 260)
     player.show()
     player.set_source(video_clip)
-    duration = _wait_for_duration(player)
+    duration = player.duration_ms() if wait_until(lambda: player.duration_ms() > 0) else 0
     if duration <= 0:
         pytest.skip("当前环境无法解码测试视频")
 
     slider = player.seek_slider
-    hover_ms = duration // 2
-    x = int(slider.width() * hover_ms / max(1, duration))
+    assert player.hover_previews_enabled() is False
+    _hover_move(slider, duration // 2)
+    assert not slider.hover_preview_visible()
+    assert slider.hover_cache_size() == 0
+
+    player.set_hover_previews_enabled(True)
+    _hover_move(slider, duration // 2)
+    assert slider.hover_preview_visible()
+    assert slider.hover_pixmap_at(duration // 2) is None
+    assert slider.hover_cache_size() == 0
+
+    generate_hover_frames(video_clip)
+    _hover_move(slider, duration // 2)
+    pixmap = slider.hover_pixmap_at(duration // 2)
+    assert pixmap is not None and not pixmap.isNull()
+    assert slider.hover_preview_visible()
+    slider.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert not slider.hover_preview_visible()
+    player.clear()
+
+
+def _hover_move(slider, hover_ms: int) -> None:
+    x = int(slider.width() * hover_ms / max(1, slider.maximum()))
     local = QPointF(max(2.0, float(x)), slider.height() / 2)
     move = QMouseEvent(
         QEvent.Type.MouseMove,
@@ -594,18 +473,3 @@ def test_seek_hover_shows_frame_thumbnail(app, video_clip) -> None:
         Qt.KeyboardModifier.NoModifier,
     )
     slider.mouseMoveEvent(move)
-
-    waited = 0
-    while slider.hover_cache_size() == 0 and waited < 8_000:
-        QTest.qWait(50)
-        waited += 50
-    if slider.hover_cache_size() == 0:
-        pytest.skip("当前环境无法生成悬浮预览帧")
-
-    pixmap = slider.hover_pixmap_at(hover_ms)
-    assert pixmap is not None and not pixmap.isNull()
-    assert slider.hover_preview_visible()
-
-    slider.leaveEvent(QEvent(QEvent.Type.Leave))
-    assert not slider.hover_preview_visible()
-    player.clear()

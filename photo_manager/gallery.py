@@ -51,6 +51,18 @@ DIRECTORY_STATS_ROLE = PATH_ROLE + 4
 RESOLUTION_ROLE = PATH_ROLE + 5
 CARD_SIZE = QSize(170, 85)
 MAX_CARD_SIZE = QSize(340, 216)
+GALLERY_SORT_OPTIONS = (
+    ("name", "名称"),
+    ("size", "大小"),
+    ("format", "格式"),
+    ("captured_at_asc", "拍摄日期从早到晚"),
+    ("captured_at", "拍摄日期从晚到早"),
+)
+
+DEFAULT_GALLERY_SORT = "captured_at_asc"
+
+# Sort modes that need each record's capture date; unknown dates sort last.
+CAPTURE_SORT_MODES = frozenset({"captured_at_asc", "captured_at"})
 
 
 def _format_bytes(size: int) -> str:
@@ -68,19 +80,15 @@ def _duration_text(value_ms: int | None, pad_minutes: bool = True) -> str:
     return format_duration(value_ms, pad_minutes=pad_minutes)
 
 
-def _video_media_text(
+def _video_resolution_text(
     record: PhotoRecord,
     resolution: object = None,
 ) -> str:
-    parts: list[str] = []
     if record.width and record.height:
-        parts.append(f"{record.width}×{record.height}")
-    elif isinstance(resolution, (tuple, list)) and len(resolution) == 2:
-        parts.append(f"{resolution[0]} × {resolution[1]}")
-    duration = _duration_text(record.duration_ms)
-    if duration:
-        parts.append(duration)
-    return " · ".join(parts) if parts else "分辨率未知"
+        return f"{record.width}×{record.height}"
+    if isinstance(resolution, (tuple, list)) and len(resolution) == 2:
+        return f"{resolution[0]}×{resolution[1]}"
+    return "分辨率未知"
 
 
 def folder_stats_lines(stats: FolderStats) -> tuple[str, ...]:
@@ -120,7 +128,10 @@ class PhotoCardDelegate(QStyledItemDelegate):
         painter.setPen(QPen(QColor("#3f7fc4") if selected else QColor("#d4d7dc"), 1))
         painter.drawRoundedRect(rect, 7, 7)
 
-        thumbnail_side = max(1, rect.height() - 10)
+        is_directory = bool(index.data(DIRECTORY_ROLE))
+        record: PhotoRecord | None = None if is_directory else index.data(RECORD_ROLE)
+        is_video = record is not None and record.is_video
+        thumbnail_side = max(1, rect.height() - (20 if is_video else 10))
         thumbnail_rect = QRect(
             rect.x() + 5,
             rect.y() + (rect.height() - thumbnail_side) // 2,
@@ -157,12 +168,12 @@ class PhotoCardDelegate(QStyledItemDelegate):
             painter.drawText(
                 thumbnail_rect,
                 Qt.AlignmentFlag.AlignCenter,
-                "文件夹" if index.data(DIRECTORY_ROLE) else "载入缩略图…",
+                "文件夹" if is_directory else "载入缩略图…",
             )
         painter.restore()
 
-        record: PhotoRecord | None = None
-        if index.data(DIRECTORY_ROLE):
+        rating_value = 0
+        if is_directory:
             path_text = index.data(PATH_ROLE)
             folder_name = str(path_text).replace("/", "\\").rsplit("\\", 1)[-1]
             stats = index.data(DIRECTORY_STATS_ROLE)
@@ -171,15 +182,14 @@ class PhotoCardDelegate(QStyledItemDelegate):
             else:
                 rows = (folder_name, "未扫描")
         else:
-            record = index.data(RECORD_ROLE)
             captured = (
                 record.captured_at.strftime("%Y-%m-%d %H:%M")
                 if record and record.captured_at
                 else "拍摄时间未知"
             )
             resolution = index.data(RESOLUTION_ROLE)
-            if record is not None and record.is_video:
-                resolution_text = _video_media_text(record, resolution)
+            if is_video and record is not None:
+                resolution_text = _video_resolution_text(record, resolution)
             elif (
                 isinstance(resolution, (tuple, list))
                 and len(resolution) == 2
@@ -189,9 +199,12 @@ class PhotoCardDelegate(QStyledItemDelegate):
                 resolution_text = "分辨率未知"
             if record and record.exposure_issue:
                 resolution_text += f" · {record.exposure_issue}"
+            details = (resolution_text,)
+            if is_video and record is not None:
+                details += (_duration_text(record.duration_ms) or "时长未知",)
             rows = (
                 captured,
-                resolution_text,
+                *details,
                 _format_bytes(record.size_bytes) if record else "",
             )
             rating_value = (
@@ -200,26 +213,36 @@ class PhotoCardDelegate(QStyledItemDelegate):
                 else 0
             )
 
-        right_left = thumbnail_rect.right() + 10
+        right_left = thumbnail_rect.right() + (7 if is_video else 10)
         badge_size = max(16, min(26, rect.height() // 4))
         text_rect = QRect(
             right_left,
             rect.y() + 10,
-            rect.right() - right_left - 8,
+            rect.right() - right_left - (5 if is_video else 8),
             rect.height() - 20,
         )
         title_font = QFont(painter.font())
         title_font.setPointSize(self.title_point_size)
         body_font = QFont(title_font)
         body_font.setPointSize(self.body_point_size)
-        if record is not None and record.is_video:
+        if is_video and record is not None:
             self._paint_video_badge(
                 painter,
                 thumbnail_rect,
                 record,
                 body_font,
             )
-        line_height = max(12, text_rect.height() // max(1, len(rows)))
+            title_font.setPointSize(self.title_point_size + 1)
+            max_line_height = max(1, (rect.height() - 6) // len(rows))
+            metrics = QFontMetrics(title_font, painter.device())
+            while metrics.height() > max_line_height and title_font.pointSize() > 1:
+                title_font.setPointSize(title_font.pointSize() - 1)
+                metrics = QFontMetrics(title_font, painter.device())
+            body_font.setPointSize(max(1, title_font.pointSize() - 1))
+            line_height = min(max_line_height, metrics.height() + 1)
+            text_rect.moveTop(rect.y() + (rect.height() - line_height * len(rows)) // 2)
+        else:
+            line_height = max(12, text_rect.height() // max(1, len(rows)))
         for row, text in enumerate(rows):
             painter.setFont(title_font if row == 0 else body_font)
             line_rect = QRect(
@@ -228,7 +251,8 @@ class PhotoCardDelegate(QStyledItemDelegate):
                 text_rect.width(),
                 line_height,
             )
-            painter.setPen(QColor("#252a31") if row != 1 else QColor("#3f5f88"))
+            is_metadata = row == 1 or (is_video and row == 2)
+            painter.setPen(QColor("#3f5f88") if is_metadata else QColor("#252a31"))
             painter.drawText(
                 line_rect,
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -236,7 +260,7 @@ class PhotoCardDelegate(QStyledItemDelegate):
                     text, Qt.TextElideMode.ElideRight, line_rect.width()
                 ),
             )
-        if not index.data(DIRECTORY_ROLE) and rating_value:
+        if rating_value:
             badge_rect = QRect(
                 rect.right() - badge_size - 5,
                 rect.bottom() - badge_size - 5,
@@ -376,6 +400,61 @@ class ZoneFilterProxyModel(QSortFilterProxyModel):
         super().__init__(parent)
         self.collection_state = collection_state
         self.media_kind_filter: str | None = None
+        self.sort_mode: str | None = None
+
+    def set_sort_mode(self, mode: str) -> None:
+        if mode == self.sort_mode:
+            return
+        self.sort_mode = mode
+        if self.sortColumn() == 0:
+            self.invalidate()
+        else:
+            self.sort(0)
+
+    def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
+        return self._sort_key(left) < self._sort_key(right)
+
+    def _sort_key(self, index: QModelIndex) -> tuple:
+        record: PhotoRecord | None = index.data(RECORD_ROLE)
+        if index.data(DIRECTORY_ROLE) or record is None:
+            name = Path(index.data(PATH_ROLE) or index.data() or "").name
+            return (0, name.casefold())
+
+        name = record.path.name.casefold()
+        if self.sort_mode == "size":
+            return (1, record.size_bytes, name)
+        if self.sort_mode == "format":
+            return (1, record.extension.casefold(), name)
+        if self.sort_mode == "captured_at_asc":
+            captured = record.captured_at
+            if captured is None:
+                return (1, 1, name)
+            return (
+                1,
+                0,
+                captured.toordinal(),
+                captured.hour,
+                captured.minute,
+                captured.second,
+                captured.microsecond,
+                name,
+            )
+        if self.sort_mode == "captured_at":
+            captured = record.captured_at
+            # Match the gallery's displayed wall-clock time; unknown dates go last.
+            if captured is None:
+                return (1, 1, name)
+            return (
+                1,
+                0,
+                -captured.toordinal(),
+                -captured.hour,
+                -captured.minute,
+                -captured.second,
+                -captured.microsecond,
+                name,
+            )
+        return (1, name)
 
     def set_media_kind_filter(self, kind: str | None) -> None:
         """Show only photos or only videos; None shows every media file."""
@@ -518,7 +597,7 @@ class PhotoViewerDialog(QDialog):
         self.records = records
         self.index = start_index
         self.thread_pool = thread_pool
-        self._pending: set[Path] = set()
+        self._pending: set[str] = set()
         self._preview_workers: set[Worker] = set()
         self._histogram_request_id = 0
 
@@ -653,14 +732,13 @@ class PhotoViewerDialog(QDialog):
 
     def show_current(self) -> None:
         record = self.records[self.index]
-        source = record.rendered_path or record.path
         self._update_title()
         self.position.setText(f"{self.index + 1} / {len(self.records)}")
         self._histogram_request_id += 1
         if record.is_video:
             self._show_video(record)
             return
-        self._show_photo(source)
+        self._show_photo(record)
 
     def _show_video(self, record: PhotoRecord) -> None:
         self.video.clear()
@@ -668,9 +746,23 @@ class PhotoViewerDialog(QDialog):
         self.image.hide()
         self.zoom_hint.setText("空格：播放/暂停")
         self.video.show()
-        self.video.set_source(record.rendered_path or record.path)
+        # Opening a video (double-click) should start playing right away.
+        self.video.set_source(
+            record.rendered_path or record.path,
+            autoplay=True,
+        )
 
-    def _show_photo(self, source: Path) -> None:
+    @staticmethod
+    def _edit_key(edit) -> str:
+        return edit.fingerprint() if edit is not None else ""
+
+    @classmethod
+    def _preview_key(cls, source: Path, edit) -> str:
+        return f"{source}::{cls._edit_key(edit)}"
+
+    def _show_photo(self, record: PhotoRecord) -> None:
+        source = record.rendered_path or record.path
+        edit = record.edit
         self.video.clear()
         self.video.hide()
         self.image.show()
@@ -683,10 +775,14 @@ class PhotoViewerDialog(QDialog):
         )
 
         try:
-            quick_preview = preview_cache_path(source, self.QUICK_PREVIEW_EDGE)
+            quick_preview = preview_cache_path(
+                source,
+                self.QUICK_PREVIEW_EDGE,
+                edit,
+            )
             if quick_preview.is_file():
                 self.set_preview(quick_preview, reset_view=False)
-            cached = preview_cache_path(source, self.PREVIEW_EDGE)
+            cached = preview_cache_path(source, self.PREVIEW_EDGE, edit)
             if cached.is_file():
                 self.set_preview(cached, reset_view=False)
                 self.request_histogram(cached)
@@ -698,7 +794,7 @@ class PhotoViewerDialog(QDialog):
                 source=source,
                 reset_view=False,
             )
-        self.queue_preview(source)
+        self.queue_preview(source, edit)
         self.preload_neighbours()
 
     def _update_title(self) -> None:
@@ -716,16 +812,22 @@ class PhotoViewerDialog(QDialog):
         issue = f"　待处理：{record.exposure_issue}" if record.exposure_issue else ""
         self.title.setText("　".join(parts) + issue)
 
-    def queue_preview(self, source: Path) -> None:
-        if source in self._pending:
+    def queue_preview(self, source: Path, edit=None) -> None:
+        key = self._preview_key(source, edit)
+        if key in self._pending:
             return
-        self._pending.add(source)
+        self._pending.add(key)
 
-        def load() -> tuple[Path, Path | None, str | None]:
+        def load() -> tuple[str, Path, Path | None, str | None]:
             try:
-                return source, create_preview(source, self.PREVIEW_EDGE), None
+                return (
+                    key,
+                    source,
+                    create_preview(source, self.PREVIEW_EDGE, edit),
+                    None,
+                )
             except Exception as error:  # noqa: BLE001 - surface load failure
-                return source, None, str(error)
+                return key, source, None, str(error)
 
         worker = Worker(load)
         self._preview_workers.add(worker)
@@ -783,16 +885,19 @@ class PhotoViewerDialog(QDialog):
 
     def preview_loaded(
         self,
-        result: tuple[Path, Path | None, str | None],
+        result: tuple[str, Path, Path | None, str | None],
         worker: Worker,
     ) -> None:
         self._preview_workers.discard(worker)
-        source, image_path, error = result
-        self._pending.discard(source)
+        key, source, image_path, error = result
+        self._pending.discard(key)
         if not self.records:
             return
         current = self.records[self.index]
-        if (current.rendered_path or current.path) != source:
+        if self._preview_key(
+            current.rendered_path or current.path,
+            current.edit,
+        ) != key:
             return
         if image_path is None:
             if self._histogram_request_id:
@@ -814,15 +919,16 @@ class PhotoViewerDialog(QDialog):
             if record.is_video:
                 continue
             source = record.rendered_path or record.path
-            if source in self._pending:
+            edit = record.edit
+            if self._preview_key(source, edit) in self._pending:
                 continue
             try:
-                cached = preview_cache_path(source, self.PREVIEW_EDGE)
+                cached = preview_cache_path(source, self.PREVIEW_EDGE, edit)
                 if cached.is_file():
                     continue
             except OSError:
                 continue
-            self.queue_preview(source)
+            self.queue_preview(source, edit)
 
     def set_preview(self, path: Path, reset_view: bool) -> None:
         pixmap = QPixmap(str(path))

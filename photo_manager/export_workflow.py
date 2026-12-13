@@ -151,11 +151,16 @@ class ExportWorkflowMixin:
             quality,
             max_bytes,
         )
+        edited = record.edit is not None and not record.edit.is_identity
         uses_render = source != record.path
         dimensions: tuple[int, int] | None = None
-        if not uses_render and record.extension in {".jpg", ".jpeg"}:
+        if (
+            not uses_render
+            and not edited
+            and record.extension in {".jpg", ".jpeg"}
+        ):
             try:
-                dimensions = image_dimensions(record.path)
+                dimensions = image_dimensions(record.path, record.edit)
             except OSError as error:
                 return None, f"无法读取 JPG 尺寸：{error}"
             if max_edge is None and max_bytes is None:
@@ -187,6 +192,10 @@ class ExportWorkflowMixin:
                 and (resized_jpg or recompressed_jpg)
             )
         )
+        if edited:
+            # The non-destructive recipe lives in the catalog; keep the
+            # original so the photo can still be re-edited after export.
+            recycle_source = False
         return (
             ExportPlan(
                 record=record,
@@ -357,6 +366,7 @@ class ExportWorkflowMixin:
                     plan.preset,
                     exiftool,
                     metadata_source=plan.record.path,
+                    edit=plan.record.edit,
                 )
                 token.check()
                 return output

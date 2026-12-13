@@ -30,23 +30,19 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QSizePolicy,
-    QSlider,
-    QSpinBox,
     QSplitter,
     QStackedWidget,
     QStyle,
@@ -61,9 +57,12 @@ from .database import Catalog
 from .export_workflow import ExportWorkflowMixin
 from .folder_tree import FolderTree
 from .gallery import (
+    CAPTURE_SORT_MODES,
     CARD_SIZE,
+    DEFAULT_GALLERY_SORT,
     DIRECTORY_ROLE,
     DIRECTORY_STATS_ROLE,
+    GALLERY_SORT_OPTIONS,
     MAX_CARD_SIZE,
     PATH_ROLE,
     RECORD_ROLE,
@@ -88,11 +87,12 @@ from .models import (
     VIDEO_KIND,
     FolderStats,
     PhotoRecord,
-    RatingExportLimit,
     ScanResult,
 )
+from .photo_editor_dialog import PhotoEditorDialog
 from .previews import create_preview
 from .scanner import list_child_directories, read_capture_time, scan_directory
+from .settings_dialog import AppliedSettings, AppSettingsDialog
 from .similarity import (
     DEFAULT_MAX_CAPTURE_GAP_SECONDS,
     DEFAULT_SIMILARITY_THRESHOLD,
@@ -101,27 +101,21 @@ from .similarity import (
 )
 from .similarity_dialog import PairwiseSimilarityDialog
 from .video import (
-    CONTAINERS,
-    QUALITY_TIERS,
-    RESOLUTION_PRESETS,
     VideoError,
     configure_ffmpeg,
     create_video_thumbnail,
     extract_frame,
     ffmpeg_available,
-    find_ffmpeg,
     format_clock,
     parse_timecode,
     probe_video,
 )
-from .video_dialog import DELETE_MODES, VideoEditorDialog
+from .video_dialog import VideoEditorDialog
 from .video_player import VideoPlayerWidget
 from .workers import ProgressReporter, Worker
 
 THUMBNAIL_EDGE = 320
 RETAINED_PREVIEW_EDGE = 1600
-DEFAULT_RATING_EDGES = {1: 1280, 2: 1920, 3: 2560, 4: 3840, 5: 3840}
-DEFAULT_RATING_SIZE_MB = {1: 1.0, 2: 2.0, 3: 4.0, 4: 8.0, 5: 10.0}
 THUMBNAIL_SIZE_LEVELS = (
     ("小图标", QSize(170, 85)),
     ("中等图标", QSize(226, 128)),
@@ -143,6 +137,7 @@ class ThumbnailCacheEntry:
     pixmap: QPixmap
     resolution: tuple[int, int] | None
     duration_ms: int | None = None
+    edit_key: str = ""
 
 
 @dataclass
@@ -154,6 +149,7 @@ class ThumbnailResult:
     resolution: tuple[int, int] | None
     duration_ms: int | None = None
     is_video: bool = False
+    edit_key: str = ""
 
 
 def format_bytes(size: int) -> str:
@@ -217,8 +213,17 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
             }
         self.histogram_visible = bool(histogram_visible)
         set_default_histogram_visible(self.histogram_visible)
+        saved_sort = str(
+            self.settings.value("default_gallery_sort", DEFAULT_GALLERY_SORT)
+        ).strip()
+        known_sorts = {mode for mode, _label in GALLERY_SORT_OPTIONS}
+        self.default_gallery_sort = (
+            saved_sort if saved_sort in known_sorts else DEFAULT_GALLERY_SORT
+        )
         self.histogram_checks: list[QCheckBox] = []
-        self.extract_clip_buttons: list[QPushButton] = []
+        self.sort_actions: dict[str, QAction] = {}
+        self.preview_action_buttons: list[QPushButton] = []
+        self.extract_clip_buttons = self.preview_action_buttons
         self.pool = QThreadPool.globalInstance()
         self.pool.setMaxThreadCount(4)
         self.current_root: Path | None = None
@@ -231,6 +236,8 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         self.thumbnail_pending: set[str] = set()
         self.thumbnail_ready: set[str] = set()
         self.thumbnail_cache: dict[str, ThumbnailCacheEntry] = {}
+        self.capture_sort_token: CancellationToken | None = None
+        self.capture_sort_checked: set[tuple[Path, int, int]] = set()
         self.video_segment_counts: dict[str, int] = {}
         self.busy_paths: set[str] = set()
         self._export_batch = None
@@ -238,6 +245,8 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         self.background_token = CancellationToken()
         self.preview_token = CancellationToken()
         self.preview_mode = "hidden"
+        self.video_editor = None
+        self.photo_editor = None
         self.retained_preview: PhotoPreviewPane | None = None
         self.side_preview: PhotoPreviewPane | None = None
         self.retained_preview_container: QWidget | None = None
@@ -263,7 +272,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         self.card_size = CARD_SIZE
         self.status = QLabel(
             "评分按 1–5；E 加入待处理区；Delete 暂存删除；Backspace 恢复；"
-            "视频双击播放，选中后在预览区点“提取精彩片段”。"
+            "照片选中后在预览区点“编辑”，视频点“剪辑”。"
         )
 
         self.gallery_model = QStandardItemModel(self)
@@ -275,6 +284,8 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
             proxy.setSourceModel(self.gallery_model)
             proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
             proxy.setFilterKeyColumn(0)
+            if state == "retained":
+                proxy.set_sort_mode(self.default_gallery_sort)
             view = GalleryView()
             view.setModel(proxy)
             if state == "retained":
@@ -358,17 +369,21 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
             )
             heading.addWidget(select_all_button)
             if state == "retained":
-                stats_button = self.compact_button("统计数量与大小")
-                stats_button.setToolTip(
-                    "递归统计当前文件夹及子文件夹的照片、视频数量和大小"
-                )
-                stats_button.clicked.connect(
-                    lambda: self.scan_folder(
-                        force_refresh=True,
-                        calculate_stats=True,
+                sort_button = self.compact_button("排序")
+                sort_menu = QMenu(sort_button)
+                sort_actions = QActionGroup(sort_menu)
+                sort_actions.setExclusive(True)
+                for mode, label in GALLERY_SORT_OPTIONS:
+                    action = sort_menu.addAction(label)
+                    action.setCheckable(True)
+                    sort_actions.addAction(action)
+                    action.setChecked(mode == self.default_gallery_sort)
+                    self.sort_actions[mode] = action
+                    action.triggered.connect(
+                        lambda _checked=False, mode=mode: self.sort_work_area(mode)
                     )
-                )
-                heading.addWidget(stats_button)
+                sort_button.setMenu(sort_menu)
+                heading.addWidget(sort_button)
                 self.similarity_button = self.compact_button("相似照片")
                 self.similarity_button.setToolTip(
                     "按拍摄时间、文件序号和画面相似度查找连拍照片"
@@ -405,6 +420,12 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
                 heading.addWidget(restore_button)
                 heading.addWidget(delete_button)
             panel_layout.addLayout(heading)
+            if state == "retained":
+                self.folder_total_size_label = QLabel()
+                self.folder_total_size_label.setStyleSheet("font-weight: 600;")
+                self.folder_total_size_label.setWordWrap(True)
+                self.folder_total_size_label.hide()
+                panel_layout.addWidget(self.folder_total_size_label)
             content_row = QHBoxLayout()
             content_row.setContentsMargins(0, 0, 0, 0)
             if state == "retained":
@@ -473,6 +494,15 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         folder_title = QLabel("文件管理器")
         folder_title.setStyleSheet("font-size: 14px; font-weight: 600;")
         folder_layout.addWidget(folder_title)
+        self.folder_stats_button = self.compact_button("统计数量与大小")
+        self.folder_stats_button.setToolTip(
+            "递归统计当前文件夹及子文件夹的照片、视频数量和所有文件大小"
+        )
+        self.folder_stats_button.setEnabled(False)
+        self.folder_stats_button.clicked.connect(
+            lambda: self.scan_folder(force_refresh=True, calculate_stats=True)
+        )
+        folder_layout.addWidget(self.folder_stats_button)
         self.folder_tree = FolderTree(self.folder_panel)
         self.folder_tree.folderRequested.connect(self.navigate_from_tree)
         folder_layout.addWidget(self.folder_tree, 1)
@@ -566,10 +596,28 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         scan_progress_row.addWidget(self.scan_progress_label, 1)
         self.scan_progress_panel.setVisible(False)
 
+        self.video_task_bar = QFrame()
+        self.video_task_bar.setFrameShape(QFrame.Shape.StyledPanel)
+        task_row = QHBoxLayout(self.video_task_bar)
+        task_row.setContentsMargins(8, 4, 8, 4)
+        self.video_task_label = QLabel("")
+        self.video_task_progress = QProgressBar()
+        self.video_task_progress.setRange(0, 100)
+        self.video_task_progress.setValue(0)
+        self.video_task_progress.setTextVisible(True)
+        self.video_task_progress.setMaximumWidth(320)
+        cancel_task_button = QPushButton("取消")
+        cancel_task_button.clicked.connect(self.cancel_video_task)
+        task_row.addWidget(self.video_task_label, 1)
+        task_row.addWidget(self.video_task_progress)
+        task_row.addWidget(cancel_task_button)
+        self.video_task_bar.setVisible(False)
+
         layout = QVBoxLayout()
         layout.addLayout(path_row)
         layout.addLayout(action_row)
         layout.addWidget(self.scan_progress_panel)
+        layout.addWidget(self.video_task_bar)
         saved_card_width = int(
             self.settings.value("thumbnail_card_width", CARD_SIZE.width())
         )
@@ -627,41 +675,63 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         header = QHBoxLayout()
         title = QLabel("预览区")
         title.setStyleSheet("font-size: 14px; font-weight: 600;")
-        extract_button = self.compact_button("提取精彩片段")
-        extract_button.setToolTip(
-            "为当前视频标记多个精彩片段的起止时间，"
-            "按指定分辨率导出后删除原视频"
-        )
-        extract_button.setEnabled(False)
-        extract_button.clicked.connect(self.extract_clip_from_preview)
-        self.extract_clip_buttons.append(extract_button)
+        action_button = self.compact_button("编辑")
+        action_button.setProperty("preview_default_text", "编辑")
+        action_button.setToolTip("裁剪、旋转并调整白平衡和色调")
+        action_button.setEnabled(False)
+        action_button.clicked.connect(self.activate_preview_action)
+        self.preview_action_buttons.append(action_button)
         histogram_check = QCheckBox("显示直方图")
         histogram_check.setChecked(self.histogram_visible)
         histogram_check.toggled.connect(self.set_histogram_visible)
         header.addWidget(title)
-        header.addWidget(extract_button)
+        header.addWidget(action_button)
         header.addStretch(1)
         header.addWidget(histogram_check)
         layout.addLayout(header)
         self.histogram_checks.append(histogram_check)
 
-    def update_extract_clip_buttons(self) -> None:
-        records = self.selected_records("retained")
-        enabled = (
-            len(records) == 1
-            and records[0].is_video
-            and not self.is_busy(records[0].path)
-        )
-        for button in self.extract_clip_buttons:
-            button.setEnabled(enabled)
-
-    def extract_clip_from_preview(self) -> None:
+    def update_preview_action_buttons(self) -> None:
         records = self.selected_records("retained")
         record = records[0] if len(records) == 1 else None
-        if record is None or not record.is_video:
-            self.status.setText("请先在工作区选中一个视频，再提取精彩片段。")
+        for button in self.preview_action_buttons:
+            default_text = str(
+                button.property("preview_default_text") or "编辑"
+            )
+            if record is None:
+                button.setText(default_text)
+                button.setEnabled(False)
+                continue
+            if record.is_video:
+                button.setText("剪辑")
+                button.setToolTip(
+                    "为当前视频标记多个精彩片段的起止时间，"
+                    "按指定分辨率导出后删除原视频"
+                )
+            else:
+                button.setText("编辑")
+                button.setToolTip("裁剪、旋转并调整白平衡和色调")
+            button.setEnabled(not self.is_busy(record.path))
+
+    def update_extract_clip_buttons(self) -> None:
+        self.update_preview_action_buttons()
+
+    def activate_preview_action(self) -> None:
+        records = self.selected_records("retained")
+        record = records[0] if len(records) == 1 else None
+        if record is None:
+            self.status.setText("请先在工作区选中一张照片或一个视频。")
             return
-        self.open_video_editor(record)
+        if self.is_busy(record.path):
+            self.status.setText("该文件正在处理，请稍候。")
+            return
+        if record.is_video:
+            self.open_video_editor(record)
+        else:
+            self.open_photo_editor(record)
+
+    def extract_clip_from_preview(self) -> None:
+        self.activate_preview_action()
 
     def build_video_overlay_panel(self) -> QWidget:
         """Preview panel that temporarily covers the pending-processing zone."""
@@ -672,16 +742,17 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         header = QHBoxLayout()
         title = QLabel("视频预览")
         title.setStyleSheet("font-size: 14px; font-weight: 600;")
-        extract_button = self.compact_button("提取精彩片段")
-        extract_button.setToolTip(
+        clip_button = self.compact_button("剪辑")
+        clip_button.setProperty("preview_default_text", "剪辑")
+        clip_button.setToolTip(
             "为当前视频标记多个精彩片段的起止时间，"
             "按指定分辨率导出后删除原视频"
         )
-        extract_button.setEnabled(False)
-        extract_button.clicked.connect(self.extract_clip_from_preview)
-        self.extract_clip_buttons.append(extract_button)
+        clip_button.setEnabled(False)
+        clip_button.clicked.connect(self.activate_preview_action)
+        self.preview_action_buttons.append(clip_button)
         header.addWidget(title)
-        header.addWidget(extract_button)
+        header.addWidget(clip_button)
         header.addStretch(1)
         self.video_preview_player = VideoPlayerWidget(panel)
         self.video_preview_player.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -766,6 +837,14 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
     def set_active_zone(self, zone: str) -> None:
         self.active_zone = zone
         self.schedule_visible_thumbnails(zone)
+
+    def sort_work_area(self, mode: str) -> None:
+        self.current_proxy("retained").set_sort_mode(mode)
+        action = self.sort_actions.get(mode)
+        if action is not None:
+            action.setChecked(True)
+        self.load_capture_times_for_sort()
+        QTimer.singleShot(0, lambda: self.schedule_visible_thumbnails("retained"))
 
     def filter_all_zones(self, text: str) -> None:
         for proxy in self.proxies.values():
@@ -941,6 +1020,8 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
     def cancel_background_operations(self) -> None:
         self.background_token.cancel()
         self.background_token = CancellationToken()
+        self.cancel_capture_sort()
+        self.capture_sort_checked.clear()
         self.scan_id += 1
         self.similarity_request_id += 1
         self.preview_token.cancel()
@@ -984,6 +1065,8 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         if self.current_root is not None and root != self.current_root:
             self.cancel_background_operations()
             self.prompt_pending_delete_on_leave()
+        if root != self.current_root:
+            self.folder_total_size_label.hide()
         self.current_root = root
         self.current_video_count = 0
         self.folder.setText(str(root))
@@ -1055,9 +1138,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
             QMessageBox.warning(self, "目录无效", "请选择一个存在的文件夹。")
             return
         self.status.setText(
-            "正在统计照片数量和大小…"
-            if calculate_stats
-            else "正在读取当前文件夹…"
+            "正在统计数量与大小…" if calculate_stats else "正在读取当前文件夹…"
         )
         self.scan_id += 1
         scan_id = self.scan_id
@@ -1117,6 +1198,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         self.start_background_worker(worker)
 
     def start_scan_progress(self, root: Path) -> None:
+        self.folder_stats_button.setEnabled(False)
         self.scan_progress.setRange(0, 0)
         self.scan_progress_label.setText(f"正在遍历：{root}")
         self.scan_progress_label.setToolTip(str(root))
@@ -1133,6 +1215,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         self.scan_progress_label.setToolTip(str(path))
 
     def finish_scan_progress(self) -> None:
+        self.folder_stats_button.setEnabled(self.current_root is not None)
         self.scan_progress_panel.setVisible(False)
         self.scan_progress_label.clear()
         self.scan_progress_label.setToolTip("")
@@ -1165,6 +1248,20 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         )
         photo_total = len(records) - self.current_video_count
         self.populate_gallery(result.directories, records, result.folder_stats)
+        size = result.tree_total_bytes
+        scope = ""
+        if result.directories:
+            scope = "（含子文件夹）" if size is not None else "（不包含子文件夹）"
+        if size is None:
+            size = result.direct_total_bytes
+        partial = " · 部分项目无法读取" if result.errors else ""
+        self.folder_total_size_label.setText(
+            f"文件总大小{scope}：{format_bytes(size)}{partial}"
+        )
+        self.folder_total_size_label.setToolTip(
+            f"文件总大小{scope}：{size:,} 字节。包含非媒体文件，不受搜索或类型筛选影响。"
+        )
+        self.folder_total_size_label.show()
         if calculate_stats:
             stats_text = " · ".join(folder_stats_lines(result.root_stats))
             message = (
@@ -1176,7 +1273,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
                 f"已载入 {photo_total:,} 张照片、"
                 f"{self.current_video_count:,} 个视频 · "
                 f"{len(result.directories)} 个子文件夹"
-                + " · 点击“统计数量与大小”更新文件夹统计"
+                + " · 如需统计子文件夹，请使用文件管理器中的“统计数量与大小”"
             )
         if result.errors:
             message += f" · {len(result.errors)} 项无法读取"
@@ -1204,6 +1301,14 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         folder_stats: dict[Path, FolderStats] | None = None,
     ) -> None:
         self.clear_retained_preview()
+        if records:
+            edits = self.catalog.photo_edits(
+                record.path for record in records
+            )
+            records = [
+                replace(record, edit=edits.get(record.path))
+                for record in records
+            ]
         self.gallery_model.clear()
         self.gallery_items = {}
         self.thumbnail_ready = set()
@@ -1262,6 +1367,9 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
                 and cached.source == preview_source
                 and cached.size_bytes == record.size_bytes
                 and cached.modified_ns == record.modified_ns
+                and cached.edit_key == (
+                    record.edit.fingerprint() if record.edit else ""
+                )
             ):
                 item.setData(cached.pixmap, THUMBNAIL_ROLE)
                 if cached.resolution is not None:
@@ -1273,6 +1381,107 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
 
         self.update_zone_counts()
         self.update_extract_clip_buttons()
+        self.load_capture_times_for_sort()
+
+    @staticmethod
+    def capture_sort_file_key(record: PhotoRecord) -> tuple[Path, int, int]:
+        return (record.path, record.size_bytes, record.modified_ns)
+
+    def load_capture_times_for_sort(self) -> None:
+        if (
+            self.capture_sort_token is not None
+            or self.current_proxy("retained").sort_mode
+            not in CAPTURE_SORT_MODES
+        ):
+            return
+        candidates = []
+        for item in self.gallery_items.values():
+            record: PhotoRecord | None = item.data(RECORD_ROLE)
+            if (
+                record is not None
+                and record.collection_state == "retained"
+                and record.captured_at is None
+                and self.capture_sort_file_key(record) not in self.capture_sort_checked
+            ):
+                candidates.append(record)
+        if not candidates:
+            return
+
+        token = CancellationToken()
+        self.capture_sort_token = token
+        self.status.setText("正在读取拍摄时间以排序…")
+
+        def task() -> dict[tuple[Path, int, int], datetime | None]:
+            dates = {}
+            for record in candidates:
+                token.check()
+                if record.is_video:
+                    try:
+                        captured = probe_video(record.path).captured_at
+                    except (OSError, VideoError):
+                        captured = None
+                else:
+                    captured = read_capture_time(record.path)
+                dates[self.capture_sort_file_key(record)] = captured
+            token.check()
+            return dates
+
+        worker = Worker(task)
+        worker.signals.finished.connect(
+            lambda dates: self.capture_sort_times_ready(token, dates)
+        )
+        worker.signals.failed.connect(
+            lambda _message: self.capture_sort_times_ready(token, {})
+        )
+        self.start_background_worker(worker)
+
+    def capture_sort_times_ready(
+        self,
+        token: CancellationToken,
+        dates: dict[tuple[Path, int, int], datetime | None],
+    ) -> None:
+        if token is not self.capture_sort_token:
+            return
+        self.capture_sort_token = None
+        self.capture_sort_checked.update(dates)
+        capture_times = {}
+        for file_key, captured in dates.items():
+            if captured is None:
+                continue
+            path, _, _ = file_key
+            key = str(path).casefold()
+            item = self.gallery_items.get(key)
+            if item is None:
+                continue
+            record: PhotoRecord = item.data(RECORD_ROLE)
+            if (
+                record.captured_at is not None
+                or self.capture_sort_file_key(record) != file_key
+            ):
+                continue
+            updated = replace(record, captured_at=captured)
+            segment_count = self.video_segment_counts.get(key, 0)
+            item.setData(updated, RECORD_ROLE)
+            item.setText(photo_label(updated, segment_count))
+            self.update_photo_item_tooltip(item, updated, segment_count)
+            capture_times[path] = captured
+        if capture_times:
+            self.catalog.set_capture_times(capture_times)
+            self.update_zone_counts()
+            QTimer.singleShot(0, self.schedule_all_visible_thumbnails)
+        if self.status.text() == "正在读取拍摄时间以排序…":
+            self.status.setText(
+                "拍摄时间读取完毕 · 无拍摄时间的文件排在最后"
+                if dates
+                else "无法读取拍摄时间"
+            )
+        if dates:
+            self.load_capture_times_for_sort()
+
+    def cancel_capture_sort(self) -> None:
+        if self.capture_sort_token is not None:
+            self.capture_sort_token.cancel()
+            self.capture_sort_token = None
 
     def schedule_visible_thumbnails(self, zone: str) -> None:
         token = self.background_token
@@ -1364,12 +1573,13 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
                     original=record.path,
                     source=preview_source,
                     known_date=record.captured_at,
+                    edit=record.edit,
                 ) -> ThumbnailResult:
                     token.check()
-                    preview = create_preview(source, THUMBNAIL_EDGE)
+                    preview = create_preview(source, THUMBNAIL_EDGE, edit)
                     captured = known_date or read_capture_time(original)
                     try:
-                        resolution = image_dimensions(original)
+                        resolution = image_dimensions(original, edit)
                     except (OSError, ValueError, RuntimeError):
                         resolution = None
                     token.check()
@@ -1379,6 +1589,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
                         preview,
                         captured,
                         resolution,
+                        edit_key=edit.fingerprint() if edit else "",
                     )
 
                 worker = Worker(load)
@@ -1452,6 +1663,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
             pixmap=pixmap,
             resolution=result.resolution,
             duration_ms=record.duration_ms,
+            edit_key=result.edit_key,
         )
 
     def update_photo_item_tooltip(
@@ -1590,6 +1802,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         self.preview_token.cancel()
         self.preview_token = CancellationToken()
         token = self.preview_token
+        edit = record.edit
         if self.preview_mode == "hidden":
             self.set_preview_mode("bottom")
         active_preview = self.active_preview_pane()
@@ -1599,7 +1812,7 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
 
         def load() -> tuple[Path, HistogramData]:
             token.check()
-            preview = create_preview(source, RETAINED_PREVIEW_EDGE)
+            preview = create_preview(source, RETAINED_PREVIEW_EDGE, edit)
             histogram = compute_histogram(preview)
             token.check()
             return preview, histogram
@@ -2260,6 +2473,24 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
                 "或安装 imageio-ffmpeg 依赖后重试。",
             )
             return
+        self.pause_main_video_preview()
+        existing = getattr(self, "video_editor", None)
+        if existing is not None:
+            try:
+                if existing.isVisible() or existing.is_exporting():
+                    existing.show()
+                    existing.raise_()
+                    existing.activateWindow()
+                    if existing.is_exporting():
+                        self.status.setText(
+                            "已有视频任务正在进行，可在任务栏查看进度。"
+                        )
+                    return
+                existing.deleteLater()
+            except RuntimeError:
+                pass
+            finally:
+                self.video_editor = None
         dialog = VideoEditorDialog(
             record,
             self.catalog,
@@ -2269,7 +2500,136 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         )
         dialog.clipsExported.connect(self.video_clips_exported)
         dialog.sourceDeleted.connect(self.video_source_deleted)
-        dialog.exec()
+        dialog.taskStarted.connect(self.video_task_started)
+        dialog.taskProgress.connect(self.video_task_progressed)
+        dialog.taskFinished.connect(self.video_task_finished)
+        dialog.finished.connect(self.video_editor_closed)
+        self.video_editor = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def open_photo_editor(self, record: PhotoRecord | None = None) -> None:
+        if record is None:
+            records = self.selected_records("retained")
+            record = records[0] if len(records) == 1 else None
+        if record is None or record.is_video:
+            self.status.setText("请先在工作区选中一张照片。")
+            return
+        if self.is_busy(record.path):
+            self.status.setText("该照片正在处理，请稍候。")
+            return
+        existing = getattr(self, "photo_editor", None)
+        if existing is not None:
+            try:
+                if (
+                    existing.isVisible()
+                    and getattr(existing, "record", None) is not None
+                    and existing.record.path == record.path
+                ):
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+                try:
+                    existing.finished.disconnect(self.photo_editor_closed)
+                except (RuntimeError, TypeError):
+                    pass
+                if existing.isVisible():
+                    existing.close()
+                else:
+                    existing.deleteLater()
+            except RuntimeError:
+                pass
+            finally:
+                self.photo_editor = None
+        dialog = PhotoEditorDialog(
+            record,
+            self.catalog,
+            self.settings,
+            self.pool,
+            self,
+        )
+        dialog.editSaved.connect(self.photo_edit_saved)
+        dialog.finished.connect(self.photo_editor_closed)
+        self.photo_editor = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def photo_editor_closed(self, *_args) -> None:
+        self.photo_editor = None
+
+    def photo_edit_saved(self, path: object, edit: object) -> None:
+        photo_path = Path(path)
+        key = str(photo_path).casefold()
+        item = self.gallery_items.get(key)
+        if item is not None:
+            record = item.data(RECORD_ROLE)
+            if record is not None:
+                normalized = (
+                    edit
+                    if edit is not None and not edit.is_identity
+                    else None
+                )
+                item.setData(
+                    replace(record, edit=normalized),
+                    RECORD_ROLE,
+                )
+            item.setData(QPixmap(), THUMBNAIL_ROLE)
+        self.thumbnail_cache.pop(key, None)
+        self.thumbnail_ready.discard(key)
+        self.thumbnail_pending.discard(key)
+        if self._current_preview_selection == photo_path:
+            self._current_preview_selection = None
+        self.status.setText(f"已保存照片调整：{photo_path.name}")
+        self.retained_selection_changed()
+        self.schedule_visible_thumbnails("retained")
+
+    def video_editor_closed(self, *_args) -> None:
+        self.video_editor = None
+        if hasattr(self, "video_task_bar"):
+            self.video_task_bar.setVisible(False)
+
+    def pause_main_video_preview(self) -> None:
+        """Stop preview playback while the segment editor is open."""
+        player = getattr(self, "video_preview_player", None)
+        if player is None:
+            return
+        try:
+            player.pause()
+        except RuntimeError:
+            pass
+
+    def video_task_started(self, title: str) -> None:
+        self.video_task_label.setText(title)
+        self.video_task_progress.setValue(0)
+        self.video_task_bar.setVisible(True)
+
+    def video_task_progressed(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        try:
+            percent = int(payload.get("percent", 0))
+        except (TypeError, ValueError):
+            percent = 0
+        self.video_task_progress.setValue(max(0, min(100, percent)))
+        text = str(payload.get("text", ""))
+        if text:
+            self.video_task_label.setText(text)
+
+    def video_task_finished(self, summary: str) -> None:
+        self.video_task_bar.setVisible(False)
+        if summary:
+            self.status.setText(summary)
+
+    def cancel_video_task(self) -> None:
+        dialog = getattr(self, "video_editor", None)
+        if dialog is None:
+            return
+        try:
+            dialog.cancel_task()
+        except RuntimeError:
+            self.video_editor = None
         self.reload_gallery()
 
     def video_clips_exported(self, paths: object) -> None:
@@ -2347,273 +2707,25 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
         self.status.setText(f"已导出视频画面：{path.name}")
 
     def configure_settings(self) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle("应用设置")
-        photoshop = QLineEdit(str(self.settings.value("photoshop_path", "")))
-        exiftool = QLineEdit(str(self.settings.value("exiftool_path", "")))
-        ps_browse = QPushButton("浏览…")
-        exif_browse = QPushButton("浏览…")
-        save = QPushButton("保存")
-
-        def browse_to(field: QLineEdit, caption: str) -> None:
-            selected, _ = QFileDialog.getOpenFileName(dialog, caption)
-            if selected:
-                field.setText(selected)
-
-        ps_browse.clicked.connect(lambda: browse_to(photoshop, "选择 Photoshop.exe"))
-        exif_browse.clicked.connect(lambda: browse_to(exiftool, "选择 ExifTool"))
-        form = QFormLayout(dialog)
-        ps_row = QHBoxLayout()
-        ps_row.addWidget(photoshop, 1)
-        ps_row.addWidget(ps_browse)
-        exif_row = QHBoxLayout()
-        exif_row.addWidget(exiftool, 1)
-        exif_row.addWidget(exif_browse)
-        form.addRow("Photoshop.exe", ps_row)
-        form.addRow("ExifTool（可选）", exif_row)
-
-        ffmpeg = QLineEdit(str(self.settings.value("ffmpeg_path", "")))
-        ffmpeg_browse = QPushButton("浏览…")
-        ffmpeg_browse.clicked.connect(lambda: browse_to(ffmpeg, "选择 ffmpeg.exe"))
-        detected = find_ffmpeg()
-        detected_label = QLabel(
-            f"自动检测：{detected}" if detected else "自动检测：未找到 ffmpeg"
+        dialog = AppSettingsDialog(
+            self.catalog,
+            self.settings,
+            self,
+            on_saved=self.apply_saved_settings,
         )
-        detected_label.setStyleSheet("color: #68717d;")
-        ffmpeg_row = QHBoxLayout()
-        ffmpeg_row.addWidget(ffmpeg, 1)
-        ffmpeg_row.addWidget(ffmpeg_browse)
-        form.addRow("ffmpeg.exe（视频处理）", ffmpeg_row)
-        form.addRow(detected_label)
-
-        limits = self.catalog.rating_export_limits()
-        rating_controls: dict[
-            int,
-            tuple[QCheckBox, QSpinBox, QCheckBox, QDoubleSpinBox],
-        ] = {}
-        form.addRow(QLabel("各评分档导出限制（保持宽高比）"))
-        for rating in range(1, 6):
-            limit = limits.get(rating, RatingExportLimit())
-
-            edge_check = QCheckBox("长边")
-            edge_check.setToolTip("按最长边等比缩放 JPEG")
-            edge_spin = QSpinBox()
-            edge_spin.setRange(64, 50000)
-            edge_spin.setSuffix(" px")
-            edge_spin.setValue(
-                limit.max_edge or DEFAULT_RATING_EDGES[rating]
-            )
-            edge_spin.setEnabled(limit.max_edge is not None)
-            edge_check.setChecked(limit.max_edge is not None)
-            edge_check.toggled.connect(edge_spin.setEnabled)
-
-            size_check = QCheckBox("大小")
-            size_check.setToolTip("超过上限时降低 JPEG 画质")
-            size_spin = QDoubleSpinBox()
-            size_spin.setRange(0.1, 1024.0)
-            size_spin.setDecimals(1)
-            size_spin.setSingleStep(0.5)
-            size_spin.setSuffix(" MB")
-            size_spin.setValue(
-                limit.max_bytes / (1024 * 1024)
-                if limit.max_bytes is not None
-                else DEFAULT_RATING_SIZE_MB[rating]
-            )
-            size_spin.setEnabled(limit.max_bytes is not None)
-            size_check.setChecked(limit.max_bytes is not None)
-            size_check.toggled.connect(size_spin.setEnabled)
-
-            rating_row = QHBoxLayout()
-            rating_row.addWidget(edge_check)
-            rating_row.addWidget(edge_spin, 1)
-            rating_row.addSpacing(12)
-            rating_row.addWidget(size_check)
-            rating_row.addWidget(size_spin, 1)
-            form.addRow(f"{rating} 分", rating_row)
-            rating_controls[rating] = (
-                edge_check,
-                edge_spin,
-                size_check,
-                size_spin,
-            )
-        rating_hint = QLabel(
-            "1–4 分至少启用一项；5 分两项都不启用表示保留原始尺寸和 RAW。"
-        )
-        rating_hint.setWordWrap(True)
-        form.addRow(rating_hint)
-
-        quality = QSpinBox()
-        quality.setRange(1, 100)
-        quality.setValue(int(self.settings.value("jpeg_quality", 85)))
-        form.addRow("JPEG 质量", quality)
-
-        opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        opacity_slider.setRange(20, 100)
-        opacity_slider.setValue(
-            max(
-                20,
-                min(
-                    100,
-                    int(self.settings.value("histogram_opacity", 75)),
-                ),
-            )
-        )
-        opacity_value = QLabel(f"{opacity_slider.value()}%")
-        opacity_slider.valueChanged.connect(
-            lambda value: opacity_value.setText(f"{value}%")
-        )
-        opacity_row = QHBoxLayout()
-        opacity_row.addWidget(opacity_slider, 1)
-        opacity_row.addWidget(opacity_value)
-        form.addRow("直方图不透明度", opacity_row)
-
-        form.addRow(
-            QLabel("4 分曝光检查：灰度直方图 0/255 端点柱高达到相邻柱 2 倍时待处理。")
-        )
-        similarity_threshold = QSpinBox()
-        similarity_threshold.setRange(50, 100)
-        similarity_threshold.setSuffix("%")
-        similarity_threshold.setValue(
-            max(
-                50,
-                min(
-                    100,
-                    int(
-                        self.settings.value(
-                            "similarity_threshold",
-                            DEFAULT_SIMILARITY_THRESHOLD,
-                        )
-                    ),
-                ),
-            )
-        )
-        form.addRow("相似照片相似度（越高越严格）", similarity_threshold)
-        max_capture_gap = QSpinBox()
-        max_capture_gap.setRange(0, 86400)
-        max_capture_gap.setSuffix(" 秒")
-        max_capture_gap.setValue(
-            max(
-                0,
-                min(
-                    86400,
-                    int(
-                        self.settings.value(
-                            "max_capture_gap_seconds",
-                            DEFAULT_MAX_CAPTURE_GAP_SECONDS,
-                        )
-                    ),
-                ),
-            )
-        )
-        form.addRow("组内最大拍摄时间间隔", max_capture_gap)
-        form.addRow(QLabel("拍摄时间无法识别的照片不受此限制。"))
-
-        video_resolution = QComboBox()
-        for key, label, _short_edge in RESOLUTION_PRESETS:
-            video_resolution.addItem(label, key)
-        saved_resolution = str(
-            self.settings.value("video_export_resolution", "original")
-        )
-        video_resolution.setCurrentIndex(
-            max(0, video_resolution.findData(saved_resolution))
-        )
-        form.addRow("视频片段默认分辨率", video_resolution)
-
-        video_quality = QComboBox()
-        for key, label, ratio in QUALITY_TIERS:
-            video_quality.addItem(f"{label}（原码率的 {int(ratio * 100)}%）", key)
-        saved_quality = str(
-            self.settings.value("video_export_quality", "original")
-        )
-        video_quality.setCurrentIndex(
-            max(0, video_quality.findData(saved_quality))
-        )
-        form.addRow("视频片段默认质量", video_quality)
-
-        video_container = QComboBox()
-        for container in CONTAINERS:
-            video_container.addItem(container.upper(), container)
-        saved_container = str(self.settings.value("video_export_container", "mp4"))
-        video_container.setCurrentIndex(
-            max(0, video_container.findData(saved_container))
-        )
-        form.addRow("视频片段格式", video_container)
-
-        video_delete_mode = QComboBox()
-        for key, label in DELETE_MODES:
-            video_delete_mode.addItem(label, key)
-        saved_delete_mode = str(
-            self.settings.value("video_export_delete_mode", "trash")
-        )
-        video_delete_mode.setCurrentIndex(
-            max(0, video_delete_mode.findData(saved_delete_mode))
-        )
-        form.addRow("导出后删除原视频", video_delete_mode)
-        form.addRow(save)
-
-        def save_settings() -> None:
-            rating_limits: dict[int, tuple[int | None, int | None]] = {}
-            for rating, (
-                edge_check,
-                edge_spin,
-                size_check,
-                size_spin,
-            ) in rating_controls.items():
-                max_edge = edge_spin.value() if edge_check.isChecked() else None
-                max_bytes = (
-                    int(size_spin.value() * 1024 * 1024)
-                    if size_check.isChecked()
-                    else None
-                )
-                if rating < 5 and max_edge is None and max_bytes is None:
-                    QMessageBox.warning(
-                        self,
-                        "导出限制",
-                        f"{rating} 分档至少需要启用长边或文件大小限制。",
-                    )
-                    return
-                rating_limits[rating] = (max_edge, max_bytes)
-
-            self.settings.setValue("photoshop_path", photoshop.text().strip())
-            self.settings.setValue("exiftool_path", exiftool.text().strip())
-            self.settings.setValue("ffmpeg_path", ffmpeg.text().strip())
-            configure_ffmpeg(ffmpeg.text().strip() or None)
-            self.settings.setValue(
-                "video_export_resolution", video_resolution.currentData()
-            )
-            self.settings.setValue(
-                "video_export_quality", video_quality.currentData()
-            )
-            self.settings.setValue(
-                "video_export_container", video_container.currentData()
-            )
-            self.settings.setValue(
-                "video_export_delete_mode", video_delete_mode.currentData()
-            )
-            self.settings.setValue("jpeg_quality", quality.value())
-            self.settings.setValue(
-                "histogram_opacity",
-                opacity_slider.value(),
-            )
-            opacity = opacity_slider.value() / 100
-            set_default_histogram_opacity(opacity)
-            for preview in (self.retained_preview, self.side_preview):
-                if preview is not None:
-                    preview.set_histogram_opacity(opacity)
-            self.settings.setValue(
-                "similarity_threshold", similarity_threshold.value()
-            )
-            self.settings.setValue("max_capture_gap_seconds", max_capture_gap.value())
-            for rating, (max_edge, max_bytes) in rating_limits.items():
-                self.catalog.set_rating_export_limit(
-                    rating,
-                    max_edge,
-                    max_bytes,
-                )
-            dialog.accept()
-
-        save.clicked.connect(save_settings)
         dialog.exec()
+
+    def apply_saved_settings(self, applied: AppliedSettings) -> None:
+        """Push freshly saved settings into the running UI."""
+
+        configure_ffmpeg(applied.ffmpeg_path or None)
+        self.default_gallery_sort = applied.default_gallery_sort
+        self.sort_work_area(applied.default_gallery_sort)
+        self.set_histogram_visible(applied.histogram_visible)
+        set_default_histogram_opacity(applied.histogram_opacity)
+        for preview in (self.retained_preview, self.side_preview):
+            if preview is not None:
+                preview.set_histogram_opacity(applied.histogram_opacity)
 
     def prepare_plugin(self) -> None:
         source = (
@@ -2876,6 +2988,19 @@ class MainWindow(ExportWorkflowMixin, QMainWindow):
     def show_error(self, message: str) -> None:
         self.status.setText(f"操作失败：{message}")
         QMessageBox.critical(self, "操作失败", message)
+
+    def closeEvent(self, event) -> None:
+        self.cancel_capture_sort()
+        dialog = getattr(self, "video_editor", None)
+        self.video_editor = None
+        if dialog is not None:
+            try:
+                if getattr(dialog, "is_exporting", lambda: False)():
+                    dialog.cancel_task()
+                dialog.close()
+            except (AttributeError, RuntimeError):
+                pass
+        super().closeEvent(event)
 
 
 def main() -> None:

@@ -1,27 +1,20 @@
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QSplitter
+from PySide6.QtWidgets import QApplication, QPushButton, QSplitter
 
 from photo_manager import ui
 from photo_manager.folder_tree import FolderTree
 
 
-@pytest.fixture(scope="module")
-def app() -> QApplication:
-    return QApplication.instance() or QApplication([])
-
-
 def test_folder_tree_loads_directories_and_navigates_only_on_activation(
-    app: QApplication, tmp_path: Path
+    app: QApplication,
+    tmp_path: Path,
 ) -> None:
     folder = tmp_path / "photos"
     child = folder / "holiday"
@@ -73,7 +66,9 @@ def test_folder_tree_loads_directories_and_navigates_only_on_activation(
 
 
 def test_main_window_keeps_tree_and_gallery_in_sync(
-    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    app: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = tmp_path / "library"
     first, second = root / "first", root / "second"
@@ -142,5 +137,65 @@ def test_main_window_keeps_tree_and_gallery_in_sync(
         toggle.trigger()
         assert window.folder_panel.isVisible()
         assert_location(second)
+    finally:
+        window.close()
+
+
+def test_open_folder_displays_direct_total_until_sidebar_button_is_clicked(
+    app: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "library"
+    subfolder = root / "subfolder"
+    subfolder.mkdir(parents=True)
+    (root / "photo.jpg").write_bytes(b"123")
+    (root / "notes.txt").write_bytes(b"ab")
+    (subfolder / "notes.txt").write_bytes(b"45678")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(ui, "QSettings", lambda *_args: settings)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setattr(ui.MainWindow, "schedule_visible_thumbnails", lambda *_: None)
+    monkeypatch.setattr(
+        ui.MainWindow, "start_background_worker", lambda _, worker: worker.run()
+    )
+
+    window = ui.MainWindow()
+    window.show()
+    try:
+        label = window.folder_total_size_label
+        panel = window.content_splitter.widget(0)
+        assert label.parentWidget() is panel
+        button = next(
+            button
+            for button in window.folder_panel.findChildren(QPushButton)
+            if button.text() == "统计数量与大小"
+        )
+        assert all(b.text() != button.text() for b in panel.findChildren(QPushButton))
+        assert not button.isEnabled()
+
+        window.navigate_to(root)
+        assert label.isVisible()
+        assert label.text() == "文件总大小（不包含子文件夹）：5 B"
+        assert not window.current_folder_stats
+        assert button.isEnabled()
+        button.click()
+        assert label.isVisible()
+        assert label.text() == "文件总大小（含子文件夹）：10 B"
+        assert subfolder.resolve() in window.current_folder_stats
+        window.search.setText("not found")
+        assert label.text() == "文件总大小（含子文件夹）：10 B"
+
+        window.navigate_to(empty)
+        assert label.isVisible()
+        assert label.text() == "文件总大小：0 B"
+        button.click()
+        assert label.text() == "文件总大小：0 B"
+        window.navigate_to(root)
+        assert label.text() == "文件总大小（不包含子文件夹）：5 B"
+        assert subfolder.resolve() in window.current_folder_stats
+        app.processEvents()
     finally:
         window.close()

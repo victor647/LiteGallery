@@ -9,8 +9,8 @@ import rawpy
 from PIL import Image, ImageOps
 from psd_tools import PSDImage
 
-from .models import ExportPreset
-
+from .models import ExportPreset, PhotoEdit
+from .photo_edit import apply_photo_edit, edited_dimensions
 
 RAW_EXTENSIONS = {".cr2", ".cr3", ".dng", ".nef"}
 MIN_JPEG_QUALITY = 1
@@ -52,15 +52,20 @@ def _read_rgb(source: Path, preview_edge: int | None) -> Image.Image:
         return image.copy()
 
 
-def image_dimensions(source: Path) -> tuple[int, int]:
+def image_dimensions(
+    source: Path,
+    edit: PhotoEdit | None = None,
+) -> tuple[int, int]:
     source = source.resolve()
     if source.suffix.lower() in RAW_EXTENSIONS:
         with rawpy.imread(str(source)) as raw:
-            return raw.sizes.width, raw.sizes.height
-    if source.suffix.lower() == ".psd":
-        return PSDImage.open(source).size
-    with Image.open(source) as image:
-        return ImageOps.exif_transpose(image).size
+            width, height = raw.sizes.width, raw.sizes.height
+    elif source.suffix.lower() == ".psd":
+        width, height = PSDImage.open(source).size
+    else:
+        with Image.open(source) as image:
+            width, height = ImageOps.exif_transpose(image).size
+    return edited_dimensions(width, height, edit)
 
 
 def _save_jpeg(image: Image.Image, destination: Path, quality: int) -> None:
@@ -71,19 +76,24 @@ def _copy_metadata(
     temporary: Path,
     exiftool_path: str,
     metadata_source: Path,
+    reset_orientation: bool = False,
 ) -> None:
     executable = Path(exiftool_path)
     if not executable.is_file():
         raise FileNotFoundError(f"找不到 ExifTool：{executable}")
+    command = [
+        str(executable),
+        "-TagsFromFile",
+        str(metadata_source),
+        "-all:all",
+    ]
+    if reset_orientation:
+        # Pixels were already rotated, so keeping the source orientation tag
+        # would rotate the exported file a second time in some viewers.
+        command.append("-Orientation=1")
+    command.extend(["-overwrite_original", str(temporary)])
     result = subprocess.run(
-        [
-            str(executable),
-            "-TagsFromFile",
-            str(metadata_source),
-            "-all:all",
-            "-overwrite_original",
-            str(temporary),
-        ],
+        command,
         capture_output=True,
         text=True,
         check=False,
@@ -109,6 +119,7 @@ def _fit_jpeg_to_size(
     preset: ExportPreset,
     exiftool_path: str | None,
     metadata_source: Path,
+    reset_orientation: bool = False,
 ) -> None:
     """Encode at the highest JPEG quality that fits the byte limit."""
 
@@ -117,7 +128,12 @@ def _fit_jpeg_to_size(
 
     _save_jpeg(image, temporary, preset.quality)
     if exiftool_path:
-        _copy_metadata(temporary, exiftool_path, metadata_source)
+        _copy_metadata(
+            temporary,
+            exiftool_path,
+            metadata_source,
+            reset_orientation,
+        )
     if temporary.stat().st_size <= max_bytes:
         return
 
@@ -141,7 +157,12 @@ def _fit_jpeg_to_size(
     while quality >= MIN_JPEG_QUALITY:
         _save_jpeg(image, temporary, quality)
         if exiftool_path:
-            _copy_metadata(temporary, exiftool_path, metadata_source)
+            _copy_metadata(
+                temporary,
+                exiftool_path,
+                metadata_source,
+                reset_orientation,
+            )
         if temporary.stat().st_size <= max_bytes:
             return
         quality -= 1
@@ -154,6 +175,7 @@ def export_to_jpeg(
     preset: ExportPreset,
     exiftool_path: str | None = None,
     metadata_source: Path | None = None,
+    edit: PhotoEdit | None = None,
 ) -> Path:
     source = source.resolve()
     destination = destination.resolve()
@@ -168,7 +190,10 @@ def export_to_jpeg(
     )
 
     try:
-        image = _read_rgb(source, preset.max_edge)
+        edited = edit is not None and not edit.is_identity
+        image = _read_rgb(source, None if edited else preset.max_edge)
+        if edited:
+            image = apply_photo_edit(image, edit)
         if preset.max_edge is not None:
             image.thumbnail(
                 (preset.max_edge, preset.max_edge), Image.Resampling.LANCZOS
@@ -181,6 +206,7 @@ def export_to_jpeg(
                     temporary,
                     exiftool_path,
                     (metadata_source or source).resolve(),
+                    reset_orientation=edited,
                 )
         else:
             _fit_jpeg_to_size(
@@ -189,6 +215,7 @@ def export_to_jpeg(
                 preset,
                 exiftool_path,
                 (metadata_source or source).resolve(),
+                reset_orientation=edited,
             )
 
         with Image.open(temporary) as rendered:

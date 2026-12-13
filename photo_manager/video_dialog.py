@@ -1,11 +1,23 @@
 from __future__ import annotations
 
 import functools
+import os
+import tempfile
 import time
+import uuid
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QThreadPool, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QSettings,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -37,8 +49,10 @@ from send2trash import send2trash
 from .cancellation import CancellationToken, OperationCancelled
 from .database import Catalog
 from .models import PhotoRecord, VideoExport, VideoSegment
+from .sound import play_export_complete_sound
 from .video import (
     CONTAINERS,
+    HOVER_FRAME_WIDTH,
     QUALITY_LABELS,
     RESOLUTION_PRESETS,
     ClipExportSettings,
@@ -51,10 +65,13 @@ from .video import (
     format_bitrate,
     format_bytes,
     format_clock,
+    format_short_duration,
     format_timecode,
-    full_video_output_name,
+    generate_hover_frames,
+    parse_short_duration,
     probe_video,
     source_video_bitrate_kbps,
+    strip_frames,
     unique_output_path,
     verify_clip,
 )
@@ -64,17 +81,25 @@ from .workers import ProgressReporter, Worker
 MIN_SEGMENT_MS = 100
 MAX_SEGMENTS = 99
 JUMP_SECONDS_MS = 10_000
+DEFAULT_MARK_LENGTH_MS = 5_000
+PREVIEW_CLIP_MS = 2_000
 SEGMENT_FRAME_IDLE_STYLE = (
     "QFrame#playerFrame { border: 2px solid transparent; border-radius: 4px; }"
 )
 SEGMENT_FRAME_ACTIVE_STYLE = (
     "QFrame#playerFrame { border: 2px solid #f2c94c; border-radius: 4px; }"
 )
+SEGMENT_FRAME_PENDING_STYLE = (
+    "QFrame#playerFrame { border: 2px solid #e5484d; border-radius: 4px; }"
+)
 SETTINGS_RESOLUTION = "video_export_resolution"
 SETTINGS_QUALITY = "video_export_quality"
 SETTINGS_CONTAINER = "video_export_container"
 SETTINGS_INCLUDE_AUDIO = "video_export_include_audio"
 SETTINGS_DELETE_MODE = "video_export_delete_mode"
+SETTINGS_FPS = "video_export_fps"
+SETTINGS_PLAY_SOUND = "video_export_play_sound"
+FPS_CHOICES = (60, 50, 30, 25, 24, 15)
 DELETE_MODES = (
     ("trash", "移入回收站"),
     ("permanent", "彻底删除（不可恢复）"),
@@ -112,11 +137,155 @@ def _setting_bool(settings: QSettings | None, key: str, default: bool) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+class SegmentTimeTable(QTableWidget):
+    """Table whose start/end cells can be dragged vertically to scrub time."""
+
+    timeDragStarted = Signal(int, int)
+    timeDragPreviewed = Signal(int, int, int)
+    timeDragFinished = Signal()
+
+    DRAG_THRESHOLD_PX = 3
+    MS_PER_PIXEL = 100
+
+    def __init__(self, rows: int, columns: int, parent=None) -> None:
+        super().__init__(rows, columns, parent)
+        self.time_columns: set[int] = set()
+        self._drag_pending = False
+        self._drag_active = False
+        self._drag_row = -1
+        self._drag_column = -1
+        self._drag_origin = QPoint()
+        self._drag_start_ms = 0
+
+    def _time_value(self, row: int, column: int) -> int:
+        item = self.item(row, column)
+        if item is None:
+            return 0
+        try:
+            return parse_short_duration(item.text())
+        except ValueError:
+            return 0
+
+    def mousePressEvent(self, event) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.state() != QAbstractItemView.State.EditingState
+        ):
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid() and index.column() in self.time_columns:
+                item = self.item(index.row(), index.column())
+                if item is not None:
+                    self._drag_pending = True
+                    self._drag_row = index.row()
+                    self._drag_column = index.column()
+                    self._drag_origin = event.position().toPoint()
+                    self._drag_start_ms = self._time_value(
+                        index.row(), index.column()
+                    )
+                    self.selectRow(index.row())
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pending or self._drag_active:
+            point = event.position().toPoint()
+            delta = self._drag_origin.y() - point.y()
+            if not self._drag_active:
+                if abs(delta) < self.DRAG_THRESHOLD_PX:
+                    return
+                self._drag_active = True
+                self.setCursor(Qt.CursorShape.SizeVerCursor)
+                self.timeDragStarted.emit(
+                    self._drag_row, self._drag_column
+                )
+            value = self._drag_start_ms + delta * self.MS_PER_PIXEL
+            self.timeDragPreviewed.emit(
+                self._drag_row, self._drag_column, value
+            )
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag_pending or self._drag_active:
+            was_active = self._drag_active
+            self._drag_pending = False
+            self._drag_active = False
+            self._drag_row = -1
+            self._drag_column = -1
+            self.unsetCursor()
+            super().mouseReleaseEvent(event)
+            if was_active:
+                self.timeDragFinished.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class ExportPreviewDialog(QDialog):
+    """Play a short sample rendered with the current export settings."""
+
+    def __init__(self, clip: Path, caption: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("导出效果预览")
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            self.resize(
+                max(900, min(1280, int(available.width() * 0.72))),
+                max(560, min(860, int(available.height() * 0.78))),
+            )
+        else:
+            self.resize(1080, 720)
+        self._clip: Path | None = Path(clip)
+        layout = QVBoxLayout(self)
+        caption_label = QLabel(caption, self)
+        caption_label.setWordWrap(True)
+        caption_label.setStyleSheet("color: #4a5560;")
+        layout.addWidget(caption_label)
+        self.player = VideoPlayerWidget(self)
+        self.player.set_jump_controls_visible(True)
+        layout.addWidget(self.player, 1)
+        close_button = QPushButton("关闭", self)
+        close_button.clicked.connect(self.accept)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(close_button)
+        layout.addLayout(row)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._clip is not None:
+            self.player.set_source(self._clip, autoplay=True)
+
+    def closeEvent(self, event) -> None:
+        self._release()
+        super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        self._release()
+        super().done(result)
+
+    def _release(self) -> None:
+        clip = self._clip
+        if clip is None:
+            return
+        self._clip = None
+        try:
+            self.player.clear()
+        except RuntimeError:
+            pass
+        try:
+            clip.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 class VideoEditorDialog(QDialog):
     """Mark highlight excerpts of one video, export them, then delete source."""
 
     clipsExported = Signal(object)
     sourceDeleted = Signal(object)
+    taskStarted = Signal(str)
+    taskProgress = Signal(object)
+    taskFinished = Signal(str)
 
     COLUMN_INDEX = 0
     COLUMN_NAME = 1
@@ -149,6 +318,11 @@ class VideoEditorDialog(QDialog):
         self._export_token: CancellationToken | None = None
         self._export_worker: Worker | None = None
         self._export_reporter: ProgressReporter | None = None
+        self._preview_exporting = False
+        self._preview_token: CancellationToken | None = None
+        self._preview_worker: Worker | None = None
+        self._preview_reporter: ProgressReporter | None = None
+        self._preview_dialog: ExportPreviewDialog | None = None
         self._export_total = 0
         self._export_exported = 0
         self._export_skipped = 0
@@ -156,11 +330,19 @@ class VideoEditorDialog(QDialog):
         self._batch_new_clips: list[Path] = []
         self._export_full_video = False
         self._full_video_clip: Path | None = None
+        self._full_video_output_dir: Path | None = None
+        self._full_video_suffix = ".mp4"
+        self._full_video_staging: Path | None = None
+        self._full_video_dimensions: tuple[int | None, int | None] = (None, None)
         self._probe_error = ""
         self._preview_error = ""
         self._video_panel_user_sized = False
         self._last_export_summary = ""
-        self._active_segment_highlight = False
+        self._frame_style = SEGMENT_FRAME_IDLE_STYLE
+        self._hover_generating = False
+        self._hover_token: CancellationToken | None = None
+        self._hover_reporter: ProgressReporter | None = None
+        self._pending_row: int | None = None
         self._ffmpeg_ok = bool(ffmpeg_available())
         self.info = self._probe_source()
         self._store_probed_metadata()
@@ -178,10 +360,15 @@ class VideoEditorDialog(QDialog):
         application = QApplication.instance()
         if application is not None:
             application.installEventFilter(self)
+        QTimer.singleShot(0, self._ensure_hover_previews)
 
     # -- public API -------------------------------------------------------
     def is_exporting(self) -> bool:
         return self._exporting
+
+    def cancel_task(self) -> None:
+        """Cancel the running background export from the main window."""
+        self._cancel_export()
 
     # -- loading ----------------------------------------------------------
     def _probe_source(self) -> VideoInfo | None:
@@ -233,6 +420,7 @@ class VideoEditorDialog(QDialog):
         except Exception as error:  # noqa: BLE001 - preview failure is not fatal
             self.player.set_status_text(f"无法预览视频：{error}")
         self.player.set_jump_controls_visible(True)
+        self.player.set_hover_previews_enabled(True)
         self.player.set_frame_rate(
             self.info.fps if self.info is not None else None
         )
@@ -265,6 +453,11 @@ class VideoEditorDialog(QDialog):
         player_layout.addWidget(self.player_frame, 1)
         player_layout.addWidget(self.info_label)
 
+        self.preview_status = QLabel("", self)
+        self.preview_status.setStyleSheet("color: #6b7480;")
+        self.preview_status.setWordWrap(True)
+        player_layout.addWidget(self.preview_status)
+
         self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.content_splitter.setChildrenCollapsible(False)
         self.content_splitter.addWidget(player_panel)
@@ -281,7 +474,7 @@ class VideoEditorDialog(QDialog):
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
         self.status_label = QLabel(
-            "设置起点和终点后添加片段；不添加片段则压缩整个视频。",
+            "用标记按钮创建片段；没有片段时将压缩整个视频。",
             self,
         )
         self.status_label.setWordWrap(True)
@@ -357,15 +550,16 @@ class VideoEditorDialog(QDialog):
             else None
         )
         bitrate_text = format_bitrate(bitrate)
+        size_text = format_bytes(self._source_size_bytes())
         if self.info is not None:
             return (
                 f"时长 {duration} · 分辨率 {resolution}"
-                f" · 码率 {bitrate_text}"
+                f" · 码率 {bitrate_text} · 大小 {size_text}"
             )
         reason = self._probe_error or "未知原因"
         return (
             f"无法读取视频详情（{reason}） · 目录记录时长 {duration}"
-            f" · 码率 {bitrate_text}"
+            f" · 码率 {bitrate_text} · 大小 {size_text}"
         )
 
     def _source_size_bytes(self) -> int:
@@ -403,11 +597,8 @@ class VideoEditorDialog(QDialog):
         self.set_start_button.setToolTip("把当前播放位置标记为片段起点（S）")
         self.set_end_button = QPushButton("标记片段末尾", self)
         self.set_end_button.setToolTip("把当前播放位置标记为片段终点（E）")
-        self.add_button = QPushButton("添加片段", self)
-        self.add_button.setToolTip("用已标记的起点和终点添加精选片段")
         self.set_start_button.clicked.connect(self._use_position_as_start)
         self.set_end_button.clicked.connect(self._use_position_as_end)
-        self.add_button.clicked.connect(self._on_add_segment)
 
         edit_grid = QGridLayout()
         edit_grid.addWidget(QLabel("起点", self), 0, 0)
@@ -421,10 +612,14 @@ class VideoEditorDialog(QDialog):
         mark_row.setSpacing(4)
         mark_row.addWidget(self.set_start_button)
         mark_row.addWidget(self.set_end_button)
-        mark_row.addWidget(self.add_button)
         mark_row.addStretch(1)
 
-        self.table = QTableWidget(0, len(self.COLUMNS), self)
+        self.table = SegmentTimeTable(0, len(self.COLUMNS), self)
+        self.table.time_columns = {self.COLUMN_START, self.COLUMN_END}
+        self.table.setStyleSheet(
+            "QTableWidget::item:selected {"
+            " background-color: #ffe38a; color: #202226; }"
+        )
         self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
         self.table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
@@ -457,6 +652,9 @@ class VideoEditorDialog(QDialog):
             )
         self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        self.table.timeDragStarted.connect(self._begin_time_drag)
+        self.table.timeDragPreviewed.connect(self._preview_time_drag)
+        self.table.timeDragFinished.connect(self._finish_time_drag)
 
         self.play_button = QPushButton("播放此段", self)
         self.up_button = QPushButton("上移", self)
@@ -466,15 +664,6 @@ class VideoEditorDialog(QDialog):
         self.up_button.clicked.connect(self._on_move_segment_up)
         self.down_button.clicked.connect(self._on_move_segment_down)
         self.delete_button.clicked.connect(self._on_delete_segment)
-        self.legend_label = QLabel(
-            "进度条：黄色 = 精选片段，蓝色 = 播放位置；"
-            "S/E 标记起止，←/→ 跳 10 秒，↑/↓ 倍速；"
-            "黄框 = 当前画面在片段内",
-            self,
-        )
-        self.legend_label.setStyleSheet("color: #6b7480;")
-        self.legend_label.setWordWrap(True)
-
         actions = QHBoxLayout()
         actions.addWidget(self.play_button)
         actions.addWidget(self.up_button)
@@ -486,7 +675,6 @@ class VideoEditorDialog(QDialog):
         layout.addLayout(edit_grid)
         layout.addLayout(mark_row)
         layout.addWidget(self.table, 1)
-        layout.addWidget(self.legend_label)
         layout.addLayout(actions)
         return group
 
@@ -507,6 +695,17 @@ class VideoEditorDialog(QDialog):
 
         self.audio_check = QCheckBox("包含音频", self)
         self.audio_check.setChecked(True)
+
+        self.fps_combo = QComboBox(self)
+        self._populate_fps_combo()
+
+        self.preview_export_button = QPushButton("预览画质", self)
+        self.preview_export_button.setToolTip(
+            "用当前导出设置渲染约 2 秒样例并播放，检查画质"
+        )
+        self.preview_export_button.clicked.connect(
+            self._preview_export_quality
+        )
 
         self.output_edit = QLineEdit(str(self.record.path.parent), self)
         self.browse_button = QPushButton("浏览…", self)
@@ -537,9 +736,12 @@ class VideoEditorDialog(QDialog):
         grid.addWidget(self.resolution_combo, 0, 1)
         grid.addWidget(QLabel("质量", self), 0, 2)
         grid.addWidget(self.quality_combo, 0, 3)
-        grid.addWidget(QLabel("格式", self), 0, 4)
-        grid.addWidget(self.container_combo, 0, 5)
-        grid.addWidget(self.audio_check, 0, 6, 1, 2)
+        grid.addWidget(QLabel("帧率", self), 0, 4)
+        grid.addWidget(self.fps_combo, 0, 5)
+        grid.addWidget(QLabel("格式", self), 0, 6)
+        grid.addWidget(self.container_combo, 0, 7)
+        grid.addWidget(self.audio_check, 0, 8, 1, 2)
+        grid.addWidget(self.preview_export_button, 0, 10)
         grid.addWidget(QLabel("输出文件夹", self), 1, 0)
         grid.addWidget(self.output_edit, 1, 1, 1, 3)
         grid.addWidget(self.browse_button, 1, 4)
@@ -547,7 +749,7 @@ class VideoEditorDialog(QDialog):
         grid.addWidget(self.delete_mode_combo, 1, 6, 1, 2)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
-        grid.setColumnStretch(6, 1)
+        grid.setColumnStretch(5, 1)
 
         for changed in (
             self.resolution_combo.currentIndexChanged,
@@ -559,6 +761,12 @@ class VideoEditorDialog(QDialog):
         self.resolution_combo.currentIndexChanged.connect(
             self._refresh_quality_labels
         )
+        self.fps_combo.currentIndexChanged.connect(
+            self._refresh_quality_labels
+        )
+        self.fps_combo.currentIndexChanged.connect(
+            self._update_size_labels
+        )
 
         self.start_button = QPushButton("开始导出", self)
         self.start_button.clicked.connect(self._start_export)
@@ -569,6 +777,17 @@ class VideoEditorDialog(QDialog):
         self.close_button = QPushButton("关闭", self)
         self.close_button.clicked.connect(self.reject)
         return group
+
+    def _populate_fps_combo(self) -> None:
+        source_fps = self.info.fps if self.info is not None else None
+        label = "保持原帧率"
+        if source_fps:
+            label += f"（{source_fps:.0f} fps）"
+        self.fps_combo.addItem(label, None)
+        for value in FPS_CHOICES:
+            if source_fps and value >= source_fps - 0.5:
+                continue
+            self.fps_combo.addItem(f"{value} fps", value)
 
     def _load_export_settings(self) -> None:
         resolution = self._setting_text(
@@ -594,6 +813,13 @@ class VideoEditorDialog(QDialog):
         if index < 0:
             index = self.container_combo.findData(self.DEFAULT_CONTAINER)
         self.container_combo.setCurrentIndex(max(0, index))
+
+        fps_text = self._setting_text(SETTINGS_FPS, "")
+        if fps_text.isdigit():
+            index = self.fps_combo.findData(int(fps_text))
+            self.fps_combo.setCurrentIndex(max(0, index))
+        else:
+            self.fps_combo.setCurrentIndex(0)
 
         self.audio_check.setChecked(
             _setting_bool(self.settings, SETTINGS_INCLUDE_AUDIO, True)
@@ -632,12 +858,20 @@ class VideoEditorDialog(QDialog):
             self.settings.setValue(
                 SETTINGS_DELETE_MODE, self.delete_mode_combo.currentData()
             )
+            fps_value = self.fps_combo.currentData()
+            self.settings.setValue(
+                SETTINGS_FPS, "" if fps_value is None else fps_value
+            )
             self.settings.sync()
         except Exception as error:  # noqa: BLE001 - settings can fail silently
             self.status_label.setText(f"保存设置失败：{error}")
 
     # -- segment table ----------------------------------------------------
     def _refresh_table(self, select_row: int | None = None) -> None:
+        if self._pending_row is not None and self._pending_row >= len(
+            self.segments
+        ):
+            self._pending_row = None
         if select_row is None:
             select_row = self._selected_row()
         self._refreshing = True
@@ -645,19 +879,28 @@ class VideoEditorDialog(QDialog):
             self.table.blockSignals(True)
             self.table.setRowCount(len(self.segments))
             for row, segment in enumerate(self.segments):
+                status_text = (
+                    "待定终点"
+                    if self._pending_row == row
+                    else self._segment_status(segment)
+                )
                 values = (
                     f"{row + 1:02d}",
                     segment.label,
-                    format_timecode(segment.start_ms),
-                    format_timecode(segment.end_ms),
-                    format_timecode(segment.duration_ms),
-                    self._segment_status(segment),
+                    format_short_duration(segment.start_ms),
+                    format_short_duration(segment.end_ms),
+                    format_short_duration(segment.duration_ms),
+                    status_text,
                 )
                 for column, text in enumerate(values):
                     item = self.table.item(row, column)
                     if item is None:
                         item = QTableWidgetItem()
-                        if column != self.COLUMN_NAME:
+                        if column not in {
+                            self.COLUMN_NAME,
+                            self.COLUMN_START,
+                            self.COLUMN_END,
+                        }:
                             item.setFlags(
                                 item.flags() & ~Qt.ItemFlag.ItemIsEditable
                             )
@@ -668,6 +911,9 @@ class VideoEditorDialog(QDialog):
             self._refreshing = False
         if 0 <= select_row < len(self.segments):
             self.table.selectRow(select_row)
+            item = self.table.item(select_row, 0)
+            if item is not None:
+                self.table.scrollToItem(item)
         self._update_controls()
         self._update_highlight_ranges()
         self._update_size_labels()
@@ -713,7 +959,9 @@ class VideoEditorDialog(QDialog):
         row = self._selected_row()
         has_selection = 0 <= row < len(self.segments)
 
-        self.start_button.setEnabled(self._ffmpeg_ok and not exporting)
+        busy = exporting or self._preview_exporting
+        self.start_button.setEnabled(self._ffmpeg_ok and not busy)
+        self.preview_export_button.setEnabled(self._ffmpeg_ok and not busy)
         self.start_button.setText(
             "开始导出" if self.segments else "压缩整个视频"
         )
@@ -725,9 +973,6 @@ class VideoEditorDialog(QDialog):
         self.cancel_button.setEnabled(exporting)
         self.save_button.setEnabled(not exporting)
         self.close_button.setEnabled(True)
-        self.add_button.setEnabled(
-            not exporting and len(self.segments) < MAX_SEGMENTS
-        )
         self.start_spin.setEnabled(not exporting)
         self.end_spin.setEnabled(not exporting)
         self.set_start_button.setEnabled(not exporting)
@@ -772,35 +1017,175 @@ class VideoEditorDialog(QDialog):
         return ""
 
     @slot_guard
-    def _on_add_segment(self) -> None:
-        if len(self.segments) >= MAX_SEGMENTS:
-            self.status_label.setText(f"最多只能添加 {MAX_SEGMENTS} 个片段。")
-            return
-        start_ms = round(self.start_spin.value() * 1000)
-        end_ms = round(self.end_spin.value() * 1000)
-        error_text = self._validate_segment(start_ms, end_ms)
-        if error_text:
-            self.status_label.setText(error_text)
-            return
-        index = len(self.segments) + 1
-        self.segments.append(
-            VideoSegment(start_ms, end_ms, label=f"片段{index:02d}")
-        )
-        self.status_label.setText(f"已添加片段{index:02d}。")
-        self._refresh_table(select_row=index - 1)
-        next_start = end_ms / 1000.0
-        self.start_spin.setValue(next_start)
-        self.end_spin.setValue(
-            min(next_start + 5.0, self._spin_max_seconds())
-        )
-
-    @slot_guard
     def _use_position_as_start(self) -> None:
-        self.start_spin.setValue(self._player_position_seconds())
+        position_ms = round(self._player_position_seconds() * 1000)
+        self.start_spin.setValue(position_ms / 1000.0)
+        if (
+            self._pending_row is not None
+            and 0 <= self._pending_row < len(self.segments)
+        ):
+            segment = self.segments[self._pending_row]
+            end_ms = segment.end_ms
+            if end_ms <= position_ms:
+                end_ms = (
+                    self.duration_ms
+                    if self.duration_ms > 0
+                    else position_ms + DEFAULT_MARK_LENGTH_MS
+                )
+            if self.duration_ms > 0:
+                end_ms = min(end_ms, self.duration_ms)
+            if end_ms <= position_ms:
+                self.status_label.setText("当前位置已接近视频结尾，无法标记起点。")
+                return
+            self.segments[self._pending_row] = replace(
+                segment,
+                start_ms=position_ms,
+                end_ms=end_ms,
+            )
+            self.end_spin.setValue(end_ms / 1000.0)
+            self._refresh_table(select_row=self._pending_row)
+            self._flash_segment_row(self._pending_row)
+            self.status_label.setText(
+                f"已更新片段{self._pending_row + 1:02d}起点："
+                f"{format_short_duration(position_ms)}"
+            )
+            return
+        segment, error_text = self._marked_segment(
+            start_ms=position_ms,
+            end_ms=None,
+        )
+        if segment is None:
+            self.status_label.setText(error_text or "无法标记片段起点。")
+            return
+        self.segments.append(segment)
+        index = len(self.segments) - 1
+        self._pending_row = index
+        self.end_spin.setValue(segment.end_ms / 1000.0)
+        self._refresh_table(select_row=index)
+        self._flash_segment_row(index)
+        self.status_label.setText(
+            f"已标记片段{index + 1:02d}起点："
+            f"{format_short_duration(segment.start_ms)}；"
+            "等待标记终点…"
+        )
 
     @slot_guard
     def _use_position_as_end(self) -> None:
-        self.end_spin.setValue(self._player_position_seconds())
+        position_ms = round(self._player_position_seconds() * 1000)
+        self.end_spin.setValue(position_ms / 1000.0)
+        if (
+            self._pending_row is not None
+            and 0 <= self._pending_row < len(self.segments)
+        ):
+            segment = self.segments[self._pending_row]
+            error_text = self._validate_segment(segment.start_ms, position_ms)
+            if error_text:
+                self.status_label.setText(error_text)
+                return
+            self.segments[self._pending_row] = replace(
+                segment,
+                end_ms=position_ms,
+            )
+            row = self._pending_row
+            self._pending_row = None
+            self._refresh_table(select_row=row)
+            self._flash_segment_row(row)
+            self.status_label.setText(
+                f"片段{row + 1:02d}已完整："
+                f"{format_short_duration(segment.start_ms)} – "
+                f"{format_short_duration(position_ms)}"
+            )
+            return
+        segment, error_text = self._marked_segment(
+            start_ms=None,
+            end_ms=position_ms,
+        )
+        if segment is None:
+            self.status_label.setText(error_text or "无法标记片段终点。")
+            return
+        self.segments.append(segment)
+        index = len(self.segments) - 1
+        self.start_spin.setValue(segment.start_ms / 1000.0)
+        self._refresh_table(select_row=index)
+        self._flash_segment_row(index)
+        self.status_label.setText(
+            f"已标记片段{index + 1:02d}终点："
+            f"{format_short_duration(segment.end_ms)}"
+        )
+
+    def _marked_segment(
+        self,
+        start_ms: int | None,
+        end_ms: int | None,
+    ) -> tuple[VideoSegment | None, str]:
+        """Build a segment from one marked endpoint and a default length."""
+        duration = max(0, self.duration_ms)
+        if start_ms is not None:
+            start = max(0, int(start_ms))
+            if duration:
+                start = min(start, max(0, duration - MIN_SEGMENT_MS))
+            # A marked start runs to the next existing clip (or the video end)
+            # until the end is set.
+            fallback = duration if duration else start + DEFAULT_MARK_LENGTH_MS
+            end = self._next_segment_start(start, fallback)
+        elif end_ms is not None:
+            end = max(0, int(end_ms))
+            if duration:
+                end = min(end, duration)
+            # A marked end starts after the previous clip (or at the video start).
+            start = self._previous_segment_end(end)
+        else:
+            return None, "没有可用的标记时间。"
+        error_text = self._validate_segment(start, end)
+        if error_text:
+            return None, error_text
+        index = len(self.segments) + 1
+        label = f"片段{index:02d}"
+        return VideoSegment(start, end, label=label), ""
+
+    def _previous_segment_end(self, position_ms: int) -> int:
+        """End of the last existing clip at or before the position (else 0)."""
+        candidates = [
+            segment.end_ms
+            for segment in self.segments
+            if segment.end_ms <= position_ms
+        ]
+        return max(candidates, default=0)
+
+    def _next_segment_start(self, position_ms: int, fallback: int) -> int:
+        """Start of the first existing clip at or after the position."""
+        candidates = [
+            segment.start_ms
+            for segment in self.segments
+            if segment.start_ms >= position_ms
+        ]
+        return min(candidates, default=fallback)
+
+    def _flash_segment_row(self, row: int) -> None:
+        """Briefly highlight a freshly marked row so the change is obvious."""
+        if row < 0 or row >= self.table.rowCount():
+            return
+        self.table.blockSignals(True)
+        try:
+            for column in range(len(self.COLUMNS)):
+                item = self.table.item(row, column)
+                if item is not None:
+                    item.setBackground(QColor("#fff3c4"))
+        finally:
+            self.table.blockSignals(False)
+        QTimer.singleShot(900, lambda row=row: self._clear_row_flash(row))
+
+    def _clear_row_flash(self, row: int) -> None:
+        if row < 0 or row >= self.table.rowCount():
+            return
+        self.table.blockSignals(True)
+        try:
+            for column in range(len(self.COLUMNS)):
+                item = self.table.item(row, column)
+                if item is not None:
+                    item.setBackground(QBrush())
+        finally:
+            self.table.blockSignals(False)
 
     def _player_position_seconds(self) -> float:
         try:
@@ -811,23 +1196,24 @@ class VideoEditorDialog(QDialog):
     def position_in_segment(self) -> bool:
         position = self.player.position_ms()
         return any(
-            segment.start_ms <= position < segment.end_ms
+            segment.start_ms <= position <= segment.end_ms
             for segment in self.segments
         )
 
     def _update_active_segment_indicator(self, *_args) -> None:
-        """Yellow frame around the player while the playhead is inside a clip."""
-        active = self.position_in_segment()
-        if active == self._active_segment_highlight:
+        """Red frame while marking is pending, yellow inside a finished clip."""
+        if self._pending_row is not None:
+            style = SEGMENT_FRAME_PENDING_STYLE
+        elif self.position_in_segment():
+            style = SEGMENT_FRAME_ACTIVE_STYLE
+        else:
+            style = SEGMENT_FRAME_IDLE_STYLE
+        if style == self._frame_style:
             return
-        self._active_segment_highlight = active
+        self._frame_style = style
         frame = getattr(self, "player_frame", None)
         if frame is not None:
-            frame.setStyleSheet(
-                SEGMENT_FRAME_ACTIVE_STYLE
-                if active
-                else SEGMENT_FRAME_IDLE_STYLE
-            )
+            frame.setStyleSheet(style)
 
     # -- keyboard shortcuts -------------------------------------------------
     @staticmethod
@@ -874,7 +1260,18 @@ class VideoEditorDialog(QDialog):
             if modal is not None and modal is not self:
                 return super().eventFilter(watched, event)
         key = event.key()
+        # Up/Down always control playback speed, even with the table or a
+        # spin box focused.
+        if key == Qt.Key.Key_Up:
+            self.player.speed_up()
+            return True
+        if key == Qt.Key.Key_Down:
+            self.player.speed_down()
+            return True
         if not self._mark_shortcuts_blocked():
+            if key == Qt.Key.Key_Space:
+                self._toggle_playback()
+                return True
             if key == Qt.Key.Key_S:
                 self._use_position_as_start()
                 return True
@@ -888,23 +1285,123 @@ class VideoEditorDialog(QDialog):
             if key == Qt.Key.Key_Right:
                 self.player.jump_ms(JUMP_SECONDS_MS)
                 return True
-            if key == Qt.Key.Key_Up:
-                self.player.speed_up()
-                return True
-            if key == Qt.Key.Key_Down:
-                self.player.speed_down()
-                return True
         return super().eventFilter(watched, event)
+
+    def _toggle_playback(self) -> None:
+        """Space pauses a running preview and resumes from where it stopped."""
+        if self.player.is_playing():
+            self.player.pause()
+            self.status_label.setText("已暂停。")
+            return
+        self.player.play()
+        if self.player.is_playing():
+            self.status_label.setText("正在播放。")
 
     @slot_guard
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._refreshing or item.column() != self.COLUMN_NAME:
+        if self._refreshing:
             return
         row = item.row()
-        if 0 <= row < len(self.segments):
+        if not 0 <= row < len(self.segments):
+            return
+        column = item.column()
+        if column == self.COLUMN_NAME:
             self.segments[row] = replace(
                 self.segments[row], label=item.text().strip()
             )
+            return
+        if column in (self.COLUMN_START, self.COLUMN_END):
+            self._apply_time_edit(row, column, item.text())
+
+    def _apply_time_edit(self, row: int, column: int, text: str) -> None:
+        """Apply a manually typed start/end time from the segment table."""
+        try:
+            value_ms = parse_short_duration(text)
+        except ValueError:
+            self.status_label.setText(
+                "无法识别的时间格式，请使用如 1m34s、94.5s 或 1:34。"
+            )
+            self._refresh_table(select_row=row)
+            return
+        segment = self.segments[row]
+        start_ms = (
+            value_ms if column == self.COLUMN_START else segment.start_ms
+        )
+        end_ms = value_ms if column == self.COLUMN_END else segment.end_ms
+        error_text = self._validate_segment(start_ms, end_ms)
+        if error_text:
+            self.status_label.setText(error_text)
+            self._refresh_table(select_row=row)
+            return
+        candidate = replace(segment, start_ms=start_ms, end_ms=end_ms)
+        self.segments[row] = candidate
+        if column == self.COLUMN_END and self._pending_row == row:
+            self._pending_row = None
+        self.status_label.setText(
+            f"片段{row + 1:02d}时间已更新："
+            f"{format_short_duration(candidate.start_ms)} – "
+            f"{format_short_duration(candidate.end_ms)}"
+        )
+        self._refresh_table(select_row=row)
+        self._flash_segment_row(row)
+
+    # -- drag time cells ---------------------------------------------------
+    def _begin_time_drag(self, row: int, column: int) -> None:
+        if not 0 <= row < len(self.segments):
+            return
+        try:
+            self.player.pause()
+        except RuntimeError:
+            pass
+        segment = self.segments[row]
+        position = (
+            segment.start_ms
+            if column == self.COLUMN_START
+            else segment.end_ms
+        )
+        self.player.seek_ms(position)
+        target = "起点" if column == self.COLUMN_START else "终点"
+        self.status_label.setText(f"拖动中：调整片段{row + 1:02d}{target}…")
+
+    def _preview_time_drag(
+        self,
+        row: int,
+        column: int,
+        value_ms: int,
+    ) -> None:
+        if not 0 <= row < len(self.segments):
+            return
+        segment = self.segments[row]
+        duration = self.duration_ms if self.duration_ms > 0 else None
+        if column == self.COLUMN_START:
+            upper = max(0, segment.end_ms - MIN_SEGMENT_MS)
+            value = max(0, min(int(value_ms), upper))
+            candidate = replace(segment, start_ms=value)
+        else:
+            lower = segment.start_ms + MIN_SEGMENT_MS
+            upper = (
+                duration
+                if duration is not None
+                else max(lower, int(value_ms))
+            )
+            value = max(lower, min(int(value_ms), upper))
+            candidate = replace(segment, end_ms=value)
+        self.player.seek_ms(value)
+        if candidate == segment:
+            return
+        self.segments[row] = candidate
+        if column == self.COLUMN_END and self._pending_row == row:
+            self._pending_row = None
+        self._refresh_table(select_row=row)
+        self.status_label.setText(
+            f"片段{row + 1:02d}："
+            f"{format_short_duration(candidate.start_ms)} – "
+            f"{format_short_duration(candidate.end_ms)}"
+        )
+
+    def _finish_time_drag(self) -> None:
+        self.status_label.setText("片段时间已调整。")
+        self._persist_segments()
 
     @slot_guard
     def _on_selection_changed(self) -> None:
@@ -913,8 +1410,12 @@ class VideoEditorDialog(QDialog):
     @slot_guard
     def _on_play_segment(self) -> None:
         row = self._selected_row()
+        self._play_segment_row(row)
+
+    def _play_segment_row(self, row: int) -> None:
         if not 0 <= row < len(self.segments):
             return
+        self.table.selectRow(row)
         segment = self.segments[row]
         try:
             self.player.set_play_range(segment.start_ms, segment.end_ms)
@@ -922,7 +1423,9 @@ class VideoEditorDialog(QDialog):
             self.status_label.setText(f"无法播放片段：{error}")
             return
         self.status_label.setText(
-            f"正在播放：{self._segment_label(segment, row + 1)}"
+            f"正在播放{self._segment_label(segment, row + 1)}："
+            f"{format_short_duration(segment.start_ms)} – "
+            f"{format_short_duration(segment.end_ms)}"
         )
 
     @slot_guard
@@ -948,6 +1451,11 @@ class VideoEditorDialog(QDialog):
             return
         segment = self.segments.pop(row)
         self.segments.insert(row - 1, segment)
+        if self._pending_row is not None:
+            if self._pending_row == row:
+                self._pending_row = row - 1
+            elif self._pending_row == row - 1:
+                self._pending_row = row
         self._refresh_table(select_row=row - 1)
 
     @slot_guard
@@ -957,6 +1465,11 @@ class VideoEditorDialog(QDialog):
             return
         segment = self.segments.pop(row)
         self.segments.insert(row + 1, segment)
+        if self._pending_row is not None:
+            if self._pending_row == row:
+                self._pending_row = row + 1
+            elif self._pending_row == row + 1:
+                self._pending_row = row
         self._refresh_table(select_row=row + 1)
 
     @slot_guard
@@ -965,6 +1478,11 @@ class VideoEditorDialog(QDialog):
         if not 0 <= row < len(self.segments):
             return
         self.segments.pop(row)
+        if self._pending_row is not None:
+            if self._pending_row == row:
+                self._pending_row = None
+            elif self._pending_row > row:
+                self._pending_row -= 1
         self.status_label.setText("已删除片段。")
         self._refresh_table(
             select_row=min(row, len(self.segments) - 1)
@@ -1021,6 +1539,7 @@ class VideoEditorDialog(QDialog):
                 include_audio=self.audio_check.isChecked(),
                 container=str(container),
                 source_size_bytes=self._source_size_bytes(),
+                fps=self.fps_combo.currentData(),
             )
             settings.validate()
         except (ValueError, VideoError):
@@ -1044,12 +1563,18 @@ class VideoEditorDialog(QDialog):
         )
         source_size = self._source_size_bytes()
         current = self.quality_combo.currentData() or self.DEFAULT_QUALITY
+        fps = (
+            self.fps_combo.currentData()
+            if hasattr(self, "fps_combo")
+            else None
+        )
         for index, (key, label) in enumerate(QUALITY_LABELS):
             settings = ClipExportSettings.for_short_edge(
                 short_edge,
                 info,
                 quality=key,
                 source_size_bytes=source_size,
+                fps=fps,
             )
             bitrate = settings.video_bitrate_kbps
             self.quality_combo.setItemText(
@@ -1059,6 +1584,87 @@ class VideoEditorDialog(QDialog):
         position = self.quality_combo.findData(current)
         if position >= 0:
             self.quality_combo.setCurrentIndex(position)
+
+    # -- hover thumbnail pre-generation ------------------------------------
+    def _ensure_hover_previews(self) -> None:
+        frames = strip_frames(self.record.path, HOVER_FRAME_WIDTH)
+        if frames:
+            self._set_hover_ready(len(frames))
+            return
+        if not self._ffmpeg_ok:
+            self.preview_status.setText("未找到 ffmpeg，无法生成悬浮预览")
+            return
+        self._start_hover_preview_generation()
+
+    def _set_hover_ready(self, count: int) -> None:
+        self.preview_status.setText(f"悬浮预览已就绪（{count} 帧）")
+
+    def _start_hover_preview_generation(self) -> None:
+        if self._hover_generating or not self._ffmpeg_ok:
+            return
+        self._hover_generating = True
+        token = CancellationToken()
+        self._hover_token = token
+        self.preview_status.setText("正在生成悬浮预览…")
+        reporter = ProgressReporter(self)
+        reporter.changed.connect(self._on_hover_progress)
+        self._hover_reporter = reporter
+        source = self.record.path
+
+        def task() -> list[Path]:
+            return generate_hover_frames(
+                source,
+                HOVER_FRAME_WIDTH,
+                progress=reporter.report,
+                token=token,
+            )
+
+        worker = Worker(task)
+        worker.signals.finished.connect(self._hover_generation_finished)
+        worker.signals.failed.connect(self._hover_generation_failed)
+        worker.signals.cancelled.connect(self._hover_generation_cancelled)
+        self.thread_pool.start(worker)
+
+    def _on_hover_progress(self, value: object) -> None:
+        try:
+            fraction = float(value)
+        except (TypeError, ValueError):
+            return
+        percent = int(max(0.0, min(1.0, fraction)) * 100)
+        self.preview_status.setText(f"正在生成悬浮预览 {percent}%…")
+
+    def _hover_generation_finished(self, frames: object) -> None:
+        self._hover_generating = False
+        self._hover_token = None
+        self._cleanup_hover_reporter()
+        count = len(frames) if isinstance(frames, list) else 0
+        if count:
+            self._set_hover_ready(count)
+        else:
+            self.preview_status.setText("未生成悬浮预览")
+
+    def _hover_generation_failed(self, message: str) -> None:
+        self._hover_generating = False
+        self._hover_token = None
+        self._cleanup_hover_reporter()
+        self.preview_status.setText(f"悬浮预览生成失败：{message}")
+
+    def _hover_generation_cancelled(self) -> None:
+        self._hover_generating = False
+        self._hover_token = None
+        self._cleanup_hover_reporter()
+        self.preview_status.setText("已取消生成悬浮预览")
+
+    def _cleanup_hover_reporter(self) -> None:
+        reporter = self._hover_reporter
+        self._hover_reporter = None
+        if reporter is None:
+            return
+        try:
+            reporter.changed.disconnect(self._on_hover_progress)
+        except (RuntimeError, TypeError):
+            pass
+        reporter.deleteLater()
 
     # -- size estimate and slider markers ---------------------------------
     def _update_highlight_ranges(self) -> None:
@@ -1092,12 +1698,6 @@ class VideoEditorDialog(QDialog):
     def _update_size_labels(self, *_args) -> None:
         if not hasattr(self, "size_label"):
             return
-        source_size = self._source_size_bytes()
-        head = (
-            f"原视频大小：{format_bytes(source_size)}"
-            if source_size
-            else "原视频大小：未知"
-        )
         if self.segments:
             total_ms = sum(segment.duration_ms for segment in self.segments)
             estimate = self._estimate_export_bytes()
@@ -1105,7 +1705,7 @@ class VideoEditorDialog(QDialog):
                 f"约 {format_bytes(estimate)}" if estimate else "无法估算"
             )
             text = (
-                f"{head} · 精选片段：{len(self.segments)} 段"
+                f"精选片段：{len(self.segments)} 段"
                 f"，共 {format_clock(total_ms)}"
                 f" · 预估导出大小：{estimate_text}"
             )
@@ -1121,7 +1721,7 @@ class VideoEditorDialog(QDialog):
                 else "整段视频"
             )
             text = (
-                f"{head} · 未添加片段：导出时将压缩转码{duration_text}"
+                f"未添加片段：导出时将压缩转码{duration_text}"
                 f" · 预估导出大小：{estimate_text}"
             )
         self.size_label.setText(text)
@@ -1131,6 +1731,9 @@ class VideoEditorDialog(QDialog):
     def _start_export(self) -> None:
         if self._exporting:
             self.status_label.setText("已有导出任务正在进行，请等待完成。")
+            return
+        if self._preview_exporting:
+            self.status_label.setText("正在渲染导出预览，请稍候。")
             return
         if not self._ffmpeg_ok:
             self.status_label.setText(
@@ -1170,6 +1773,17 @@ class VideoEditorDialog(QDialog):
         self._batch_new_clips = []
         self._export_full_video = full_video
         self._full_video_clip = None
+        self._full_video_staging = None
+        self._full_video_output_dir = output_dir
+        self._full_video_suffix = export_settings.suffix
+        self._full_video_dimensions = (None, None)
+        staging_path: Path | None = None
+        if full_video:
+            staging_path = output_dir / (
+                f".{self.record.path.stem}."
+                f"{uuid.uuid4().hex[:8]}.tmp{export_settings.suffix}"
+            )
+            self._full_video_staging = staging_path
         self.progress_bar.setValue(0)
         self._stop_preview()
         self._update_controls()
@@ -1178,11 +1792,15 @@ class VideoEditorDialog(QDialog):
             if full_video
             else f"正在导出 1/{self._export_total}…"
         )
+        self.taskStarted.emit(
+            "压缩整个视频" if full_video else "导出视频片段"
+        )
         self._spawn_export_worker(
             export_segments,
             export_settings,
             output_dir,
             full_video=full_video,
+            staging_path=staging_path,
         )
 
     def _spawn_export_worker(
@@ -1191,6 +1809,7 @@ class VideoEditorDialog(QDialog):
         export_settings: ClipExportSettings,
         output_dir: Path,
         full_video: bool = False,
+        staging_path: Path | None = None,
     ) -> None:
         token = self._export_token
         if token is None:
@@ -1242,18 +1861,17 @@ class VideoEditorDialog(QDialog):
                     continue
                 reporter.report(("progress", index, total, label, 0.0))
                 try:
-                    filename = (
-                        full_video_output_name(source, suffix)
-                        if full_video
-                        else clip_output_name(
+                    if full_video and staging_path is not None:
+                        destination = staging_path
+                    else:
+                        filename = clip_output_name(
                             source,
                             index,
                             segment.start_ms,
                             segment.end_ms,
                             suffix,
                         )
-                    )
-                    destination = unique_output_path(output_dir, filename)
+                        destination = unique_output_path(output_dir, filename)
                     exported_path = Path(
                         export_clip(
                             source,
@@ -1338,6 +1956,173 @@ class VideoEditorDialog(QDialog):
         self.cancel_button.setEnabled(False)
         self.status_label.setText("正在取消导出…")
 
+    # -- export quality preview -------------------------------------------
+    @slot_guard
+    def _preview_export_quality(self) -> None:
+        if self._exporting or self._preview_exporting:
+            self.status_label.setText("已有导出任务正在进行，请稍候。")
+            return
+        if not self._ffmpeg_ok:
+            self.status_label.setText("未找到 ffmpeg，无法渲染导出预览。")
+            return
+        settings = self._build_export_settings()
+        if settings is None:
+            return
+        start_ms, end_ms, error_text = self._preview_range()
+        if error_text:
+            self.status_label.setText(error_text)
+            return
+        destination = Path(tempfile.gettempdir()) / (
+            f"litegallery-export-preview-{uuid.uuid4().hex[:8]}"
+            f"{settings.suffix}"
+        )
+        token = CancellationToken()
+        self._preview_token = token
+        self._preview_exporting = True
+        self._update_controls()
+        self.progress_bar.setValue(0)
+        self.status_label.setText("正在渲染导出预览… 0%")
+        reporter = ProgressReporter(self)
+        reporter.changed.connect(self._on_preview_progress)
+        self._preview_reporter = reporter
+        source = self.record.path
+
+        def task() -> Path:
+            return export_clip(
+                source,
+                destination,
+                start_ms,
+                end_ms,
+                settings,
+                progress=reporter.report,
+                token=token,
+            )
+
+        worker = Worker(task)
+        worker.signals.finished.connect(
+            lambda path, active_settings=settings: self._preview_rendered(
+                Path(path), active_settings
+            )
+        )
+        worker.signals.failed.connect(self._preview_failed)
+        worker.signals.cancelled.connect(self._preview_cancelled)
+        self._preview_worker = worker
+        try:
+            self.thread_pool.start(worker)
+        except RuntimeError as error:
+            self._finish_preview_state()
+            self.status_label.setText(f"无法启动预览任务：{error}")
+
+    def _preview_range(self) -> tuple[int, int, str]:
+        duration = self.duration_ms
+        center = self.player.position_ms()
+        half = PREVIEW_CLIP_MS // 2
+        if duration > 0:
+            start_ms = max(0, center - half)
+            end_ms = start_ms + PREVIEW_CLIP_MS
+            if end_ms > duration:
+                end_ms = duration
+                start_ms = max(0, end_ms - PREVIEW_CLIP_MS)
+            if end_ms - start_ms < MIN_SEGMENT_MS:
+                start_ms = max(0, duration - PREVIEW_CLIP_MS)
+                end_ms = duration
+        else:
+            start_ms = max(0, center - half)
+            end_ms = start_ms + PREVIEW_CLIP_MS
+        if end_ms - start_ms < MIN_SEGMENT_MS:
+            return 0, 0, "视频太短，无法生成导出预览。"
+        return start_ms, end_ms, ""
+
+    def _on_preview_progress(self, value: object) -> None:
+        try:
+            fraction = float(value)
+        except (TypeError, ValueError):
+            return
+        percent = int(max(0.0, min(1.0, fraction)) * 100)
+        self.progress_bar.setValue(percent)
+        self.status_label.setText(f"正在渲染导出预览… {percent}%")
+
+    def _preview_rendered(
+        self,
+        clip: Path,
+        settings: ClipExportSettings,
+    ) -> None:
+        self._finish_preview_state()
+        self.progress_bar.setValue(0)
+        if not clip.is_file():
+            self.status_label.setText("导出预览文件不存在。")
+            return
+        try:
+            info = probe_video(clip)
+        except VideoError:
+            info = None
+        caption = self._preview_caption(clip, info, settings)
+        self._preview_dialog = ExportPreviewDialog(clip, caption, self)
+        self._preview_dialog.finished.connect(self._preview_dialog_closed)
+        self._preview_dialog.show()
+        self._preview_dialog.raise_()
+        self._preview_dialog.activateWindow()
+        self.status_label.setText("导出预览已生成。")
+
+    def _preview_caption(
+        self,
+        clip: Path,
+        info: VideoInfo | None,
+        settings: ClipExportSettings,
+    ) -> str:
+        parts = ["当前导出设置样例"]
+        if info is not None:
+            parts.append(format_short_duration(info.duration_ms))
+            if info.display_width and info.display_height:
+                parts.append(f"{info.display_width}×{info.display_height}")
+        if settings.video_bitrate_kbps:
+            parts.append(
+                f"目标码率 {format_bitrate(settings.video_bitrate_kbps)}"
+            )
+        try:
+            parts.append(format_bytes(clip.stat().st_size))
+        except OSError:
+            pass
+        return " · ".join(parts)
+
+    def _preview_failed(self, message: str) -> None:
+        self._finish_preview_state()
+        self.progress_bar.setValue(0)
+        self.status_label.setText(f"导出预览失败：{message}")
+
+    def _preview_cancelled(self) -> None:
+        self._finish_preview_state()
+        self.progress_bar.setValue(0)
+        self.status_label.setText("已取消导出预览。")
+
+    def _finish_preview_state(self) -> None:
+        self._preview_exporting = False
+        self._preview_token = None
+        self._preview_worker = None
+        reporter = self._preview_reporter
+        self._preview_reporter = None
+        if reporter is not None:
+            try:
+                reporter.changed.disconnect(self._on_preview_progress)
+            except (RuntimeError, TypeError):
+                pass
+            reporter.deleteLater()
+        self._update_controls()
+
+    def _preview_dialog_closed(self, *_args) -> None:
+        self._preview_dialog = None
+        self.status_label.setText("已关闭导出预览。")
+
+    def _cancel_export_preview(self) -> None:
+        if self._preview_token is not None:
+            self._preview_token.cancel()
+        if self._preview_dialog is not None:
+            try:
+                self._preview_dialog.close()
+            except RuntimeError:
+                pass
+            self._preview_dialog = None
+
     @slot_guard
     def _on_export_progress(self, payload: object) -> None:
         if not isinstance(payload, tuple) or not payload:
@@ -1351,6 +2136,12 @@ class VideoEditorDialog(QDialog):
             self.progress_bar.setValue(overall)
             self.status_label.setText(
                 f"正在导出 {index}/{total}：{label} {percent}%"
+            )
+            self.taskProgress.emit(
+                {
+                    "percent": overall,
+                    "text": f"正在导出 {index}/{total}：{label} {percent}%",
+                }
             )
             return
         if kind == "failed":
@@ -1384,6 +2175,13 @@ class VideoEditorDialog(QDialog):
         width: int | None,
         height: int | None,
     ) -> None:
+        if self._export_full_video:
+            # The whole-video output is renamed after the source is deleted,
+            # so its catalog record and signal are deferred until then.
+            self._full_video_clip = clip
+            self._full_video_dimensions = (width, height)
+            self._export_exported += 1
+            return
         row = self._segment_row(segment)
         if row >= 0:
             self.segments[row] = replace(
@@ -1405,12 +2203,35 @@ class VideoEditorDialog(QDialog):
                 f"片段{index:02d}：写入导出记录失败（{error}）"
             )
         self._export_exported += 1
-        if self._export_full_video:
-            self._full_video_clip = clip
         self._batch_new_clips.append(clip)
         self._refresh_table(select_row=row if row >= 0 else None)
 
     @slot_guard
+    def _exported_output_paths(self) -> list[Path]:
+        if self._export_full_video:
+            clip = self._full_video_clip
+            return [clip] if clip is not None and clip.is_file() else []
+        return [
+            path for path in self._batch_new_clips if path.is_file()
+        ]
+
+    def _export_size_line(self) -> str:
+        """Actual output size of this run and the saving vs the source."""
+        total = 0
+        for path in self._exported_output_paths():
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+        source = self._source_size_bytes()
+        if total <= 0 or not source:
+            return ""
+        saved = round((1 - total / source) * 100)
+        return (
+            f"导出大小：{format_bytes(total)}"
+            f"（原视频 {format_bytes(source)}，节省 {saved}%）"
+        )
+
     def _export_finished(self, _result: object) -> None:
         self._finalize_export()
         failed = len(self._batch_failures)
@@ -1418,13 +2239,25 @@ class VideoEditorDialog(QDialog):
             f"导出完成：成功 {self._export_exported} 个，"
             f"跳过 {self._export_skipped} 个，失败 {failed} 个。"
         )
+        size_line = self._export_size_line()
+        if size_line:
+            summary = f"{summary}\n{size_line}"
         self._last_export_summary = summary
         self.status_label.setText(summary)
+        self._notify_export_complete()
+        self.taskFinished.emit(summary)
         if self._batch_failures:
             self._show_failures("导出完成，但部分片段失败")
             return
         if self._source_ready_for_deletion():
             self._confirm_delete_source()
+
+    def _notify_export_complete(self) -> None:
+        """Play the completion chime when the app settings allow it."""
+
+        if not _setting_bool(self.settings, SETTINGS_PLAY_SOUND, True):
+            return
+        play_export_complete_sound()
 
     @slot_guard
     def _export_cancelled(self) -> None:
@@ -1432,6 +2265,7 @@ class VideoEditorDialog(QDialog):
         self.status_label.setText(
             "已取消导出；已完成的片段已保留，原视频未删除。"
         )
+        self.taskFinished.emit("已取消导出")
         if self._batch_failures:
             self._show_failures("导出已取消")
 
@@ -1447,6 +2281,7 @@ class VideoEditorDialog(QDialog):
         self._emit_new_clips()
         self._update_controls()
         self.status_label.setText("导出任务失败，原视频未删除。")
+        self.taskFinished.emit("导出任务失败，原视频未删除。")
         self._show_failures("导出任务失败")
 
     def _finalize_export(self, reset_progress: bool = False) -> None:
@@ -1535,23 +2370,42 @@ class VideoEditorDialog(QDialog):
 
     @slot_guard
     def _confirm_delete_source(self) -> None:
+        if not self.isVisible():
+            # The window may have been hidden while exporting in the background.
+            self.show()
+            self.raise_()
+            self.activateWindow()
         mode = self._delete_mode()
-        method = "彻底删除" if mode == "permanent" else "移入回收站"
+        network = self._is_network_source()
+        if network and mode != "permanent":
+            method = "彻底删除（网络位置不支持回收站）"
+        else:
+            method = "彻底删除" if mode == "permanent" else "移入回收站"
         if self._export_full_video:
             lead = "已将整个视频压缩转码并验证。"
         else:
             lead = f"已导出并验证 {len(self.segments)} 个片段。"
+        size_line = self._export_size_line()
+        size_block = f"\n\n{size_line}" if size_line else ""
         prompt = (
-            f"{lead}\n\n导出完成后原视频将{method}，是否继续？\n"
+            f"{lead}{size_block}\n\n"
+            f"导出完成后原视频将{method}，是否继续？\n"
             f"{self.record.path}"
         )
-        if mode == "permanent":
+        if mode == "permanent" or network:
             prompt += "\n\n注意：彻底删除后无法恢复。"
+        staging = self._full_video_staging if self._export_full_video else None
         answer = QMessageBox.question(self, "删除原视频", prompt)
         if answer != QMessageBox.StandardButton.Yes:
-            self.status_label.setText(
-                f"{self._last_export_summary} 原视频已保留。".strip()
-            )
+            if staging is not None and staging.is_file():
+                self._keep_full_video_output(
+                    staging,
+                    f"{self._last_export_summary} 原视频已保留。",
+                )
+            else:
+                self.status_label.setText(
+                    f"{self._last_export_summary} 原视频已保留。".strip()
+                )
             return
         # Windows keeps the source locked while QMediaPlayer has it loaded, and a
         # locked file cannot be deleted. Release the preview handle first, then
@@ -1564,7 +2418,13 @@ class VideoEditorDialog(QDialog):
             self._show_warning(
                 "无法删除原视频", f"{method}失败：{error}"
             )
-            self.status_label.setText("原视频未删除。")
+            if staging is not None and staging.is_file():
+                self._keep_full_video_output(
+                    staging,
+                    f"原视频未删除（{method}失败）。",
+                )
+            else:
+                self.status_label.setText("原视频未删除。")
             return
         try:
             self.catalog.remove_photo(self.record.path)
@@ -1573,13 +2433,62 @@ class VideoEditorDialog(QDialog):
                 "清理目录记录失败",
                 f"原视频已{method}，但目录记录清理失败：{error}",
             )
+        if staging is not None and staging.is_file():
+            final = self._finalize_full_video_output(staging)
+            self.status_label.setText(
+                f"已导出：{final.name}；原视频已{method}。"
+            )
+        else:
+            self.status_label.setText(self._last_export_summary)
         self._save_export_settings()
         self.sourceDeleted.emit(self.record.path)
         self.accept()
 
+    def _finalize_full_video_output(self, staging: Path) -> Path:
+        """Rename the transcoded file to the source name after deleting it."""
+        output_dir = self._full_video_output_dir or staging.parent
+        target = output_dir / (
+            f"{self.record.path.stem}{self._full_video_suffix}"
+        )
+        if target.exists() and target != self.record.path:
+            target = unique_output_path(output_dir, target.name)
+        os.replace(staging, target)
+        self._full_video_clip = target
+        self._register_full_video_export(target)
+        return target
+
+    def _keep_full_video_output(self, staging: Path, message: str) -> Path:
+        output_dir = self._full_video_output_dir or staging.parent
+        target = unique_output_path(
+            output_dir,
+            f"{self.record.path.stem}{self._full_video_suffix}",
+        )
+        os.replace(staging, target)
+        self._full_video_clip = target
+        self._register_full_video_export(target)
+        self.status_label.setText(f"{message} 导出文件：{target.name}")
+        return target
+
+    def _register_full_video_export(self, output: Path) -> None:
+        width, height = self._full_video_dimensions
+        try:
+            self.catalog.add_video_export(
+                VideoExport(
+                    source=self.record.path,
+                    output_path=output,
+                    start_ms=0,
+                    end_ms=self.duration_ms,
+                    width=width,
+                    height=height,
+                )
+            )
+        except Exception as error:  # noqa: BLE001 - cache write is best effort
+            self._batch_failures.append(f"写入导出记录失败（{error}）")
+        self.clipsExported.emit([output])
+
     def _delete_source(self) -> None:
         """Delete the source with the selected method, retrying for file locks."""
-        permanent = self._delete_mode() == "permanent"
+        permanent = self._permanent_delete_required()
         last_error: BaseException | None = None
         for attempt in range(3):
             try:
@@ -1592,6 +2501,12 @@ class VideoEditorDialog(QDialog):
                 return
             except Exception as error:  # noqa: BLE001 - lock may clear shortly
                 last_error = error
+                # The shell recycle bin rejects UNC paths and some mapped
+                # network drives; fall back to a permanent delete instead of
+                # failing the whole export workflow.
+                if not permanent and self._is_network_source():
+                    permanent = True
+                    continue
                 if attempt == 2:
                     break
                 application = QApplication.instance()
@@ -1599,6 +2514,33 @@ class VideoEditorDialog(QDialog):
                     application.processEvents()
                 time.sleep(0.25)
         raise last_error or OSError("删除原视频失败。")
+
+    def _is_network_source(self) -> bool:
+        """True for UNC paths and mapped network drives (no recycle bin)."""
+        text = str(self.record.path)
+        if text.startswith("\\\\"):
+            return True
+        if os.name != "nt":
+            return False
+        drive = self.record.path.drive
+        if not drive:
+            return False
+        try:
+            import ctypes
+
+            DRIVE_REMOTE = 4
+            return (
+                ctypes.windll.kernel32.GetDriveTypeW(f"{drive}\\")
+                == DRIVE_REMOTE
+            )
+        except Exception:  # noqa: BLE001 - best-effort detection
+            return False
+
+    def _permanent_delete_required(self) -> bool:
+        return (
+            self._delete_mode() == "permanent"
+            or self._is_network_source()
+        )
 
     def _restore_preview_source(self) -> None:
         """Reload the preview after a failed or declined deletion."""
@@ -1634,22 +2576,29 @@ class VideoEditorDialog(QDialog):
 
     def reject(self) -> None:
         if self._exporting:
-            self._show_exporting_notice()
+            self.hide()
             return
         super().reject()
 
     def closeEvent(self, event) -> None:
+        self._cancel_export_preview()
         if self._exporting:
+            # Keep the job running in the background and just hide the window.
             event.ignore()
-            self._show_exporting_notice()
+            self.hide()
             return
+        if self._hover_token is not None:
+            self._hover_token.cancel()
         application = QApplication.instance()
         if application is not None:
             application.removeEventFilter(self)
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
+        self._cancel_export_preview()
         self._release_preview()
+        if self._hover_token is not None:
+            self._hover_token.cancel()
         application = QApplication.instance()
         if application is not None:
             application.removeEventFilter(self)

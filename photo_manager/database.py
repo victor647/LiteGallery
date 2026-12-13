@@ -10,6 +10,7 @@ from pathlib import Path
 from .models import (
     ExportPreset,
     FolderStats,
+    PhotoEdit,
     PhotoRecord,
     RatingExportLimit,
     VideoExport,
@@ -132,6 +133,19 @@ class Catalog:
                 );
                 CREATE INDEX IF NOT EXISTS video_exports_path_idx
                     ON video_exports(path);
+
+                CREATE TABLE IF NOT EXISTS photo_edits (
+                    path TEXT PRIMARY KEY COLLATE NOCASE,
+                    rotation INTEGER NOT NULL DEFAULT 0,
+                    mirrored INTEGER NOT NULL DEFAULT 0,
+                    crop_left REAL NOT NULL DEFAULT 0,
+                    crop_top REAL NOT NULL DEFAULT 0,
+                    crop_right REAL NOT NULL DEFAULT 1,
+                    crop_bottom REAL NOT NULL DEFAULT 1,
+                    temperature REAL NOT NULL DEFAULT 0,
+                    tint REAL NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             columns = {
@@ -379,7 +393,12 @@ class Catalog:
                 f"SELECT * FROM photos {predicate} ORDER BY path COLLATE NOCASE",
                 parameters,
             ).fetchall()
-        return [self._record_from_row(row) for row in rows]
+        records = [self._record_from_row(row) for row in rows]
+        edits = self.photo_edits(record.path for record in records)
+        return [
+            replace(record, edit=edits.get(record.path))
+            for record in records
+        ]
 
     def photo(self, path: Path) -> PhotoRecord | None:
         with self._connect() as connection:
@@ -388,7 +407,8 @@ class Catalog:
             ).fetchone()
         if row is None:
             return None
-        return self._record_from_row(row)
+        record = self._record_from_row(row)
+        return replace(record, edit=self.photo_edit(record.path))
 
     def folder_stats(self, root: Path) -> tuple[int, int]:
         with self._connect() as connection:
@@ -647,10 +667,103 @@ class Catalog:
                 ),
             )
 
+    @staticmethod
+    def _photo_edit_from_row(row: sqlite3.Row) -> PhotoEdit:
+        return PhotoEdit(
+            rotation=row["rotation"],
+            mirrored=bool(row["mirrored"]),
+            crop_left=row["crop_left"],
+            crop_top=row["crop_top"],
+            crop_right=row["crop_right"],
+            crop_bottom=row["crop_bottom"],
+            temperature=row["temperature"],
+            tint=row["tint"],
+        )
+
+    def photo_edit(self, path: Path) -> PhotoEdit | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM photo_edits WHERE path = ?",
+                (str(path),),
+            ).fetchone()
+        return None if row is None else self._photo_edit_from_row(row)
+
+    def photo_edits(
+        self,
+        paths: Iterable[Path],
+    ) -> dict[Path, PhotoEdit]:
+        items = list(paths)
+        if not items:
+            return {}
+        wanted = {str(path).casefold() for path in items}
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM photo_edits"
+            ).fetchall()
+        result: dict[Path, PhotoEdit] = {}
+        for row in rows:
+            path = Path(row["path"])
+            if str(path).casefold() in wanted:
+                result[path] = self._photo_edit_from_row(row)
+        return result
+
+    def set_photo_edit(
+        self,
+        path: Path,
+        edit: PhotoEdit | None,
+    ) -> None:
+        """Store an edit, or remove the record when the edit is neutral."""
+
+        if edit is None or edit.is_identity:
+            self.clear_photo_edit(path)
+            return
+        updated_at = datetime.now(UTC).isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO photo_edits(
+                    path, rotation, mirrored, crop_left, crop_top,
+                    crop_right, crop_bottom, temperature, tint, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    rotation = excluded.rotation,
+                    mirrored = excluded.mirrored,
+                    crop_left = excluded.crop_left,
+                    crop_top = excluded.crop_top,
+                    crop_right = excluded.crop_right,
+                    crop_bottom = excluded.crop_bottom,
+                    temperature = excluded.temperature,
+                    tint = excluded.tint,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(path),
+                    edit.rotation,
+                    1 if edit.mirrored else 0,
+                    edit.crop_left,
+                    edit.crop_top,
+                    edit.crop_right,
+                    edit.crop_bottom,
+                    edit.temperature,
+                    edit.tint,
+                    updated_at,
+                ),
+            )
+
+    def clear_photo_edit(self, path: Path) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM photo_edits WHERE path = ?",
+                (str(path),),
+            )
+
     def remove_photo(self, path: Path) -> None:
         parent = Path(path).resolve().parent
         with self._connect() as connection:
             connection.execute("DELETE FROM photos WHERE path = ?", (str(path),))
+            connection.execute(
+                "DELETE FROM photo_edits WHERE path = ?", (str(path),)
+            )
             connection.execute(
                 "DELETE FROM video_segments WHERE path = ?", (str(path),)
             )

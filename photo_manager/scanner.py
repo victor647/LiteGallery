@@ -168,10 +168,14 @@ def scan_folder_tree_stats(
     folder: Path,
     progress: Callable[[Path], None] | None = None,
     token: CancellationToken | None = None,
-) -> tuple[dict[Path, FolderStats], FolderStats]:
+    *,
+    errors: list[str],
+) -> tuple[dict[Path, FolderStats], FolderStats, int]:
+    """Collect media stats and sum all regular files in the same traversal."""
     direct_stats: dict[Path, FolderStats] = {}
     children: dict[Path, list[Path]] = {}
     totals: dict[Path, FolderStats] = {}
+    tree_total_bytes = 0
     stack: list[tuple[Path, bool]] = [(folder, False)]
 
     while stack:
@@ -196,6 +200,8 @@ def scan_folder_tree_stats(
                                 continue
                             if not entry.is_file(follow_symlinks=False):
                                 continue
+                            size = entry.stat(follow_symlinks=False).st_size
+                            tree_total_bytes += size
                             suffix = Path(entry.name).suffix.lower()
                             if suffix in PHOTO_EXTENSIONS:
                                 photo_count += 1
@@ -203,11 +209,11 @@ def scan_folder_tree_stats(
                                 video_count += 1
                             else:
                                 continue
-                            total_bytes += entry.stat(follow_symlinks=False).st_size
-                        except OSError:
-                            continue
-            except OSError:
-                pass
+                            total_bytes += size
+                        except OSError as error:
+                            errors.append(f"{entry.path}: {error}")
+            except OSError as error:
+                errors.append(f"{current}: {error}")
             direct_stats[current] = FolderStats(
                 photo_count=photo_count,
                 total_bytes=total_bytes,
@@ -231,7 +237,7 @@ def scan_folder_tree_stats(
             )
         totals[current] = total
 
-    return totals, direct_stats.get(folder, FolderStats())
+    return totals, direct_stats.get(folder, FolderStats()), tree_total_bytes
 
 
 def scan_directory(
@@ -254,6 +260,7 @@ def scan_directory(
     directories: list[Path] = []
     errors: list[str] = []
     video_count = 0
+    direct_total_bytes = 0
     known = {str(record.path).casefold(): record for record in known_records}
 
     if progress is not None:
@@ -267,6 +274,8 @@ def scan_directory(
                     if entry.is_dir(follow_symlinks=False):
                         directories.append(Path(entry.path).resolve())
                     elif entry.is_file(follow_symlinks=False):
+                        stat = entry.stat(follow_symlinks=False)
+                        direct_total_bytes += stat.st_size
                         suffix = Path(entry.name).suffix.lower()
                         if suffix in VIDEO_EXTENSIONS:
                             media_kind = VIDEO_KIND
@@ -274,7 +283,6 @@ def scan_directory(
                             media_kind = PHOTO_KIND
                         else:
                             continue
-                        stat = entry.stat(follow_symlinks=False)
                         path = Path(entry.path).resolve()
                         old_record = known.get(str(path).casefold())
                         unchanged = (
@@ -335,11 +343,13 @@ def scan_directory(
 
     records.sort(key=lambda record: record.path.name.casefold())
     directories.sort(key=lambda path: path.name.casefold())
+    tree_total_bytes = None
     if calculate_stats:
-        computed_folder_stats, root_stats = scan_folder_tree_stats(
+        computed_folder_stats, root_stats, tree_total_bytes = scan_folder_tree_stats(
             root,
             progress=progress,
             token=token,
+            errors=errors,
         )
         folder_stats = {
             directory: computed_folder_stats.get(directory, FolderStats())
@@ -359,10 +369,12 @@ def scan_directory(
     return ScanResult(
         root=root,
         records=tuple(records),
-        errors=tuple(errors),
+        errors=tuple(dict.fromkeys(errors)),
         directories=tuple(directories),
         folder_stats=folder_stats,
         root_stats=root_stats,
         computed_folder_stats=computed_folder_stats,
         direct_video_count=video_count,
+        tree_total_bytes=tree_total_bytes,
+        direct_total_bytes=direct_total_bytes,
     )
